@@ -1,6 +1,6 @@
 # Lunara — Project Context for AI Assistants
 
-> Read this file before making recommendations or changing code for Lunara. It records the project's goals, decisions, conventions, dependencies, and current development status. Treat the actual repository source as authoritative if it differs from this document.
+> Read this file before making recommendations or changing code for Lunara. It records the project's goals, decisions, conventions, dependencies, and current development status. Treat the actual repository source as authoritative if it differs from this document. Historical stage notes are snapshots; the last "Current development status" and "Next development milestone" sections are authoritative.
 
 ## Project identity
 
@@ -37,6 +37,7 @@ Namespaces used in the existing interfaces:
 
 - `lunara::runtime`
 - `lunara::compiler`
+- `lunara::libraries`
 
 Include style used in the project:
 
@@ -76,6 +77,20 @@ Lunara/
       premake5.lua
       interpreter.hpp
       interpreter.cpp
+    libraries/
+      premake5.lua
+      library_api.hpp / library_api.cpp
+      library_internal.hpp
+      base/base.hpp / base.cpp
+      table/table.hpp / table.cpp
+      string/string.hpp / string.cpp
+      string/pack.hpp / pack.cpp
+      math/math.hpp / math.cpp
+      utf8/utf8.hpp / utf8.cpp
+      package/package.hpp / package.cpp
+      io/io.hpp / io.cpp
+      os/os.hpp / os.cpp
+      debug/debug.hpp / debug.cpp
     jit/
       premake5.lua
     aot/
@@ -403,15 +418,14 @@ note as the current next action.
 
 ## Suggested next action
 
-Integrate Stage 8 into the actual repository. Add `runtime/value.hpp` and
-`src/runtime/value.cpp` to `lunara-runtime`; add `vm/interpreter.hpp`,
-`src/vm/interpreter.cpp` and the `lunara-vm` Premake project; include `src/vm`
-after runtime and compiler in the root workspace; and add
-`tests/vm/interpreter_tests.cpp` to `lunara-tests`. Keep the Stage 7 bytecode
-IR/verifier and Stage 4 `SemanticSymbol::environmentSymbolId` update. Build
-with the real Catch2 v3, Premake and Windows/MSVC setup. The interpreter package
-is an incremental delivery; integration in the user's working repository has
-not yet been confirmed.
+Integrate Stage 14 into the actual repository. Add `src/libraries/premake5.lua`
+and include `src/libraries` after `src/runtime`, `src/compiler`, and `src/vm` in
+the root workspace. Link `lunara-libraries` from the host executable that
+installs the standard libraries. Add `tests/libraries/standard_library_tests.cpp`
+to `lunara-tests`. Run with the user's real Catch2 v3, Premake, Visual Studio
+and MSVC setup. After integration, the next development task is Stage 15:
+resumable VM frames and the versioned coroutine library. Stage 17 JIT/AsmJit
+and Stage 19 host multithreading remain deferred.
 
 ### Bytecode lowering completion and validation — Stage 7
 
@@ -511,7 +525,7 @@ They have not been run with the user's Windows/MSVC/Premake workspace. The
 package is incremental and integration in the actual Lunara repository is not
 confirmed.
 
-## Current development sequence and deferred work
+## Historical development sequence snapshot (Stage 11 delivery)
 
 **Current completed milestone: Stage 11 — GC lifecycle, weak tables and
 finalizers.** The current package is `lunara-runtime-stage11.zip`. It extends
@@ -834,40 +848,195 @@ Validation actually performed in this generation environment:
   Catch2-compatible shim, not the user's installed Catch2. The user's actual
   Premake/Visual Studio/MSVC workspace has not been verified.
 
-## Current next development direction
+## Current development status — Stage 13 complete
 
-Proceed with **Stage 13 — Numeric and conversion conformance**. Do not start the
-standard libraries until versioned number representation, parsing, conversion,
-overflow and comparison semantics have a stable contract. This is especially
-important because Lua 5.0–5.2 use one floating-point number type, whereas Lua
-5.3+ expose integer and float subtypes with version-specific arithmetic rules.
+Stage 13 adds version-selected numeric behaviour in `src/runtime/numeric.hpp`
+and `numeric.cpp`, integrated into `src/vm/interpreter.cpp`.
 
-Stage 13 should cover:
+Implemented under the standard Lua 64-bit integer / IEEE-754 binary64 profile:
 
-1. Exact numeric representation and version-dependent integer availability.
-2. Integer overflow/wraparound and conversion boundaries.
-3. Floor division, modulo, shifts, bitwise operations and mixed comparisons.
-4. String-to-number conversion and parser/runtime numeral agreement.
-5. Boundary/property tests for 32/64-bit limits, NaN, infinities, signed zero,
-   and integer/float comparisons near precision limits.
+- Lua 5.0–5.2 use one floating-point number subtype. Lua 5.3–5.5 use signed
+  64-bit integer and binary64 float subtypes.
+- Version-aware source numeral parsing: Lua 5.0 decimal numerals, 5.1 hex
+  integer numerals, and 5.2+ hex floating-point numerals.
+- Signed numeric-string parsing, version-gated hexadecimal conversion and
+  arithmetic string coercion (core coercion disabled in Lua 5.4+).
+- Integer/float normalization, exact integer conversion and mixed comparison
+  that avoids rounding an integer to binary64 first.
+- Wrapping 64-bit integer addition, subtraction, multiplication and negation;
+  floor division, modulo, bitwise operations and logical shifts.
+- Locale-independent round-trip formatting, explicitly not yet byte-for-byte
+  identical to each Lua build's `tostring`/`printf` formatting.
+- VM numeric constant decoding, register/argument normalization, arithmetic
+  opcodes and version-aware numeric `for` preparation/iteration.
+- Numeric `for` in Lua 5.3 wraps the hidden integer control index; Lua 5.4+
+  terminates an integer loop on overflow and rejects a zero step. Integer
+  limits use direction-sensitive rounding; control expressions can be numeric
+  strings independently of core arithmetic string coercion.
 
-Future sequence remains: Stage 14 versioned standard libraries; Stage 15 Lua
-coroutines; Stage 16 conformance/fuzzing/CI; Stage 17 JIT using the existing
-AsmJit submodule; Stage 18 AOT/debugger/bundler/CLI; Stage 19 host-level
-multithreading. Keep this dependency order and revise only when implementation
-findings justify it.
+Important scope limits:
 
-**JIT/AsmJit remains explicitly deferred to Stage 17.** Preserve the bytecode
-interpreter as the reference execution path and keep the bytecode IR independent
-from AsmJit.
+- This models standard 64-bit integers and binary64 floats, not custom
+  `LUA_32BITS` or non-default float configurations.
+- The `LuaVersion` enum has language versions, not patch releases. Lua 5.3
+  decimal integer overflow uses post-5.3.2 behaviour (overflow becomes float).
+- Full `tonumber`, `tostring`, `string.format`, and math-library surfaces are
+  Stage 14 work. Exact formatting compatibility and locale-specific numeral
+  parsing remain open.
+- Differential tests against each official Lua release belong to Stage 16.
 
-**Host-level multithreading remains explicitly deferred to Stage 19.** The
-current VM, managed heap and type registry are single-threaded. Lua coroutines
-are a separate Stage 15 feature; do not conflate them with OS threads. Define
-state isolation, heap ownership, GC coordination and native callback rules
-before adding locks, atomics or parallel execution.
+The user requires headers beside `.cpp` files under `src/`; do not create a
+physical `include/` directory. Add `numeric.cpp` to the `lunara-runtime`
+project and `numeric_semantics_tests.cpp` to tests if source globs do not
+already pick them up. Add `numeric_vm_tests.cpp` to tests. Existing source
+includes use `<runtime/numeric.hpp>` and `<vm/interpreter.hpp>`.
 
-Continue incremental packages, Doxygen comments for public APIs, Catch2 tests,
-and exact notes about which compiler/sanitizer/toolchain actually ran. Headers
-stay beside `.cpp` files under `src/`; use Premake `vpaths` only for Visual
-Studio virtual filters, not a physical `include/` directory.
+Validation actually performed in this generation environment:
+
+- GCC 14.2 strict C++20 build (`-Wall -Wextra -Wpedantic -Werror`): the combined
+  Stage 8–13 runtime/VM test set passed 130/130.
+- Clang 17 strict C++20 build: the same combined test set passed 130/130.
+- GCC AddressSanitizer + UndefinedBehaviorSanitizer: the focused Stage 13
+  numeric/runtime VM test set passed 42/42.
+- Tests use Catch2 v3 include syntax but were run here with a local
+  Catch2-compatible shim, not the user's installed Catch2. The user's actual
+  Premake/Visual Studio/MSVC workspace has not been verified.
+
+## Current development status — Stage 14 initial standard-library implementation complete
+
+Stage 14 adds a dedicated standard-library subsystem under `src/libraries/`.
+The user's on-disk convention is preserved: each header sits beside its `.cpp`
+file, with modules split into physical subfolders. Do not introduce a separate
+physical `include/` tree.
+
+Source layout:
+
+```text
+src/libraries/
+  library_api.hpp / library_api.cpp
+  library_internal.hpp
+  premake5.lua
+  base/base.hpp / base.cpp
+  table/table.hpp / table.cpp
+  string/string.hpp / string.cpp
+  string/pack.hpp / pack.cpp
+  math/math.hpp / math.cpp
+  utf8/utf8.hpp / utf8.cpp
+  package/package.hpp / package.cpp
+  io/io.hpp / io.cpp
+  os/os.hpp / os.cpp
+  debug/debug.hpp / debug.cpp
+```
+
+The Premake project is `lunara-libraries`, defined in
+`src/libraries/premake5.lua`. It links `lunara-vm` and `lunara-runtime`, uses
+`..` as the `src` include root, and gathers sources recursively. Include it
+from the root workspace after runtime/compiler/VM projects:
+
+```lua
+include "src/runtime"
+include "src/compiler"
+include "src/vm"
+include "src/libraries"
+```
+
+### Uniform versioned API
+
+- `StandardLibraryOptions` carries host capabilities and host adapter callbacks.
+- `LibraryContext` supplies per-interpreter, version-aware registration through
+  `addFunction` and `addGlobalFunction`.
+- `ApiEntry` and `apiCatalog()` are the central catalogue of implemented
+  library fields, their first and last supported Lua language versions, and
+  any fixed host-capability requirement.
+- `LuaApiProfile::has(library, name)` tests language-version availability;
+  `enabled(library, name)` additionally tests declared host permissions;
+  `available()` and `enabledEntries()` enumerate the corresponding sets.
+- `installStandardLibraries(interpreter, version, options)` installs modules
+  once per interpreter and sets `_G`, `_VERSION`, and
+  `_LUNARA_LIBRARY_VERSION`. Duplicate installation and installation on a
+  closed interpreter are rejected.
+- The API catalogue represents this project's implemented subset, not every
+  field in the upstream Lua manuals. Keep the known gaps explicit and close
+  them in conformance work.
+
+Installed library groups:
+
+- Base globals and host-adapted chunk loading (`loadstring` for 5.0–5.1,
+  `load` for 5.2+), raw table/metatable helpers, protected calls, iteration,
+  `print`, simplified `collectgarbage`, and versioned globals.
+- Table: core list operations, Lua 5.0 legacy helpers, 5.1 `maxn`, 5.2
+  `pack`/`unpack`, 5.3 `move`, and 5.5 `create`.
+- String: byte/string helpers, matching/substitution/formatting, 5.0 `gfind`,
+  5.1+ `gmatch`, 5.3+ binary `pack`/`packsize`/`unpack`, and host-adapted dump.
+- Math: trigonometric/exponential functions, versioned old aliases, integer
+  helpers from 5.3, and per-interpreter pseudo-random state.
+- UTF-8 module on 5.3+.
+- Package: legacy 5.0 `_LOADED`/`require`; 5.1+ package/preload/loaders; 5.2+
+  searchers/searchpath; source and host resolver searchers; host dynamic
+  library callback.
+- I/O: sandboxed files and input/output callbacks; OS: host-adapted process,
+  environment, locale, exit and filesystem services; debug: restricted
+  opt-in inspection subset.
+
+Host/security decisions:
+
+- `HostCapability` defaults to `None` and separates language availability
+  from host permission.
+- File access is rooted at `fileRoot` and canonical paths are checked against
+  that root. A supplied `sourceReader` or `moduleResolver` is trusted host code
+  and must enforce its own policy.
+- Process execution, process exit, locale changes, dynamic library loading,
+  source compilation and bytecode dumps are adapters; Lunara does not call
+  `std::system`, `std::exit`, mutate process locale, or load native modules by
+  itself.
+- Debug is installed only with `DebugInspection`.
+- Coroutine library is intentionally omitted from Stage 14; coroutine frames
+  belong to Stage 15.
+
+Known Stage 14 limitations (do not claim full Lua library conformance yet):
+
+- `load` accepts source strings only: no reader functions, binary chunks or
+  custom environments.
+- Lua patterns are translated to `std::regex`; `%b` and `%f` are not yet
+  implemented, and adversarial regex worst-case complexity needs a safer
+  engine/limits.
+- `math.random` uses `std::mt19937_64`, not each official Lua release's exact
+  PRNG sequence. Exact formatting and all `string.format` corner cases remain
+  open.
+- I/O does not yet include standard `io.stdin/stdout/stderr`, `io.input`,
+  `io.output`, `io.close`, `io.flush`, `io.tmpfile`; standard input/output are
+  callbacks. The current standard-input `io.read` implementation is line-based.
+- Package has no built-in native C searcher; `package.loadlib` requires the
+  host `dynamicLibraryLoader` adapter.
+- Debug is intentionally partial: hooks and complete local/upvalue stack
+  inspection are not implemented.
+- Coroutine support is not included; it remains Stage 15.
+
+Validation actually performed in this generation environment:
+
+- GCC strict C++20 build (`-Wall -Wextra -Wpedantic -Werror`): the Stage 14
+  library test executable passed 16/16.
+- Clang 17 strict C++20 build: the same Stage 14 library test executable
+  passed 16/16.
+- Tests use Catch2 v3 include syntax but were run here using a local
+  Catch2-compatible shim, not the user's installed Catch2 v3.
+- This environment did not verify the user's real Premake/Visual Studio/MSVC
+  workspace. Run that build after integrating `src/libraries/premake5.lua`.
+
+## Next development milestone — Stage 15
+
+Implement Lua coroutines by adding resumable/suspended VM frames and
+`coroutine.create`, `resume`, `yield`, `status`, `running`, `isyieldable`,
+`wrap`, and version-correct behavior. Coroutines are cooperative execution
+contexts, not OS threads. Keep the VM single-threaded.
+
+Longer-term roadmap:
+
+- Stage 16: official Lua 5.0–5.5 differential conformance tests, fuzzing and CI.
+- Stage 17: JIT compiler using the existing AsmJit Git submodule.
+- Stage 18: AOT compiler, debugger, bundler and CLI completion.
+- Stage 19: host-level multithreading, independent runtime states, ownership
+  boundaries and GC coordination.
+
+Keep the current runtime single-threaded. Do not pull AsmJit/JIT work forward
+or start host-level multithreading before their milestones and prerequisites.

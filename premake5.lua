@@ -52,6 +52,7 @@ group "Runtime"
 
 include "src/vm"
 include "src/runtime"
+include "src/libraries"
 
 
 -- =========================================================

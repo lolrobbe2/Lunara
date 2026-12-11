@@ -1,6 +1,7 @@
 #include <vm/interpreter.hpp>
 #include <runtime/closure.hpp>
 #include <runtime/metamethods.hpp>
+#include <runtime/numeric.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -213,73 +214,112 @@ namespace lunara::vm
             fail(callStack, location, "Arithmetic operation requires numeric operands.");
         }
 
-        [[nodiscard]] std::int64_t integerValue(const Value& value,
-            const std::vector<std::string>& callStack, SourceLocation location)
+        /**
+         * @brief Converts a numeric-for control expression to a number.
+         *
+         * Numeric-for preparation uses Lua's number conversion rules for
+         * control expressions, including numeric strings. This conversion is
+         * deliberately separate from ordinary arithmetic coercion because
+         * Lua 5.4+ still converts numeric-for controls even though core
+         * arithmetic no longer coerces strings.
+         */
+        [[nodiscard]] std::optional<Value> numericForValue(
+            const Value& value, const runtime::NumericSemantics& semantics)
         {
-            if (const std::int64_t* integer = std::get_if<std::int64_t>(&value.storage()))
+            if (value.isNumber())
             {
-                return *integer;
+                return semantics.normalize(value);
             }
-            if (const double* number = std::get_if<double>(&value.storage()))
+            if (value.isString())
             {
-                if (std::isfinite(*number) && std::trunc(*number) == *number
-                    && *number >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
-                    && *number < -static_cast<double>(std::numeric_limits<std::int64_t>::min()))
+                const runtime::NumericResult parsed =
+                    semantics.parseString(std::get<std::string>(value.storage()));
+                if (parsed)
                 {
-                    return static_cast<std::int64_t>(*number);
+                    return parsed.value;
                 }
             }
-            fail(callStack, location, "Bitwise operation requires an integer-convertible operand.");
+            return std::nullopt;
         }
 
-        [[nodiscard]] std::int64_t wrapAdd(std::int64_t left, std::int64_t right) noexcept
+        struct IntegerForLimit final
         {
-            return std::bit_cast<std::int64_t>(
-                std::bit_cast<std::uint64_t>(left) + std::bit_cast<std::uint64_t>(right));
+            std::int64_t value = 0;
+            bool stopNow = false;
+        };
+
+        /**
+         * @brief Converts a numeric-for limit to an integer without changing the loop range.
+         *
+         * Positive steps round the limit down; negative steps round it up.
+         * Values outside the signed integer range are clipped when the loop
+         * moves toward that bound, or mark the loop as immediately complete
+         * when it moves away from the bound.
+         */
+        [[nodiscard]] std::optional<IntegerForLimit> integerForLimit(
+            const Value& limit,
+            std::int64_t step,
+            const runtime::NumericSemantics& semantics)
+        {
+            if (const std::int64_t* integer = std::get_if<std::int64_t>(&limit.storage()))
+            {
+                return IntegerForLimit{ *integer, false };
+            }
+
+            const std::optional<Value> numberValue = numericForValue(limit, semantics);
+            if (!numberValue.has_value())
+            {
+                return std::nullopt;
+            }
+            const std::optional<double> number = semantics.toFloat(*numberValue);
+            if (!number.has_value())
+            {
+                return std::nullopt;
+            }
+
+            constexpr double MinimumIntegerAsFloat = -9223372036854775808.0;
+            constexpr double MaximumIntegerExclusiveAsFloat = 9223372036854775808.0;
+
+            if (std::isnan(*number))
+            {
+                return IntegerForLimit{
+                    std::numeric_limits<std::int64_t>::min(), step >= 0 };
+            }
+            if (*number >= MaximumIntegerExclusiveAsFloat)
+            {
+                return IntegerForLimit{
+                    std::numeric_limits<std::int64_t>::max(), step < 0 };
+            }
+            if (*number < MinimumIntegerAsFloat)
+            {
+                return IntegerForLimit{
+                    std::numeric_limits<std::int64_t>::min(), step >= 0 };
+            }
+
+            const double rounded = step < 0 ? std::ceil(*number) : std::floor(*number);
+            return IntegerForLimit{ static_cast<std::int64_t>(rounded), false };
         }
 
-        [[nodiscard]] std::int64_t wrapSubtract(std::int64_t left, std::int64_t right) noexcept
+        [[nodiscard]] std::int64_t wrappingIntegerAdd(
+            std::int64_t left, std::int64_t right) noexcept
         {
-            return std::bit_cast<std::int64_t>(
-                std::bit_cast<std::uint64_t>(left) - std::bit_cast<std::uint64_t>(right));
-        }
-
-        [[nodiscard]] std::int64_t wrapMultiply(std::int64_t left, std::int64_t right) noexcept
-        {
-            return std::bit_cast<std::int64_t>(
-                std::bit_cast<std::uint64_t>(left) * std::bit_cast<std::uint64_t>(right));
+            const std::uint64_t leftBits = std::bit_cast<std::uint64_t>(left);
+            const std::uint64_t rightBits = std::bit_cast<std::uint64_t>(right);
+            return std::bit_cast<std::int64_t>(leftBits + rightBits);
         }
 
         [[nodiscard]] Value parseNumberConstant(const compiler::NumberConstant& constant,
             LuaVersion version, const std::vector<std::string>& callStack,
             SourceLocation location)
         {
-            const std::string& spelling = constant.spelling;
-            const bool looksInteger = spelling.find_first_of(".eEpP") == std::string::npos;
-            if (runtime::isAtLeast(version, LuaVersion::Lua53) && looksInteger)
+            const runtime::NumericSemantics numeric(version);
+            const runtime::NumericResult result = numeric.parseLiteral(constant.spelling);
+            if (!result)
             {
-                errno = 0;
-                char* end = nullptr;
-                const std::size_t signOffset = (!spelling.empty()
-                    && (spelling.front() == '+' || spelling.front() == '-')) ? 1U : 0U;
-                const bool hexadecimal = spelling.size() > signOffset + 1U
-                    && spelling[signOffset] == '0'
-                    && (spelling[signOffset + 1U] == 'x' || spelling[signOffset + 1U] == 'X');
-                const long long parsed = std::strtoll(spelling.c_str(), &end, hexadecimal ? 0 : 10);
-                if (end != spelling.c_str() && end != nullptr && *end == '\0' && errno != ERANGE)
-                {
-                    return Value(static_cast<std::int64_t>(parsed));
-                }
+                fail(callStack, location,
+                    "Invalid numeric constant '" + constant.spelling + "'.");
             }
-
-            errno = 0;
-            char* end = nullptr;
-            const double parsed = std::strtod(spelling.c_str(), &end);
-            if (end == spelling.c_str() || end == nullptr || *end != '\0')
-            {
-                fail(callStack, location, "Invalid numeric constant '" + spelling + "'.");
-            }
-            return Value(parsed);
+            return result.value;
         }
 
         [[nodiscard]] Value constantValue(const Constant& constant, LuaVersion version,
@@ -309,82 +349,26 @@ namespace lunara::vm
                 constant);
         }
 
-        [[nodiscard]] std::string formatNumber(double value)
-        {
-            std::ostringstream stream;
-            stream << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
-            return stream.str();
-        }
-
         [[nodiscard]] std::string concatenateValue(const Value& value,
-            const std::vector<std::string>& callStack, SourceLocation location)
+            LuaVersion version, const std::vector<std::string>& callStack, SourceLocation location)
         {
             if (const std::string* text = std::get_if<std::string>(&value.storage()))
             {
                 return *text;
             }
-            if (const std::int64_t* integer = std::get_if<std::int64_t>(&value.storage()))
+            if (value.isNumber())
             {
-                return std::to_string(*integer);
-            }
-            if (const double* number = std::get_if<double>(&value.storage()))
-            {
-                return formatNumber(*number);
+                return runtime::NumericSemantics(version).format(value);
             }
             fail(callStack, location, "Concatenation requires string or numeric operands.");
         }
 
         [[nodiscard]] std::optional<int> compareValues(const Value& left, const Value& right,
-            const std::vector<std::string>& callStack, SourceLocation location)
+            LuaVersion version, const std::vector<std::string>& callStack, SourceLocation location)
         {
             if (left.isNumber() && right.isNumber())
             {
-                const std::int64_t* leftInteger = std::get_if<std::int64_t>(&left.storage());
-                const std::int64_t* rightInteger = std::get_if<std::int64_t>(&right.storage());
-                if (leftInteger != nullptr && rightInteger != nullptr)
-                {
-                    return *leftInteger < *rightInteger ? -1
-                        : (*leftInteger > *rightInteger ? 1 : 0);
-                }
-                if (leftInteger == nullptr && rightInteger == nullptr)
-                {
-                    const double a = std::get<double>(left.storage());
-                    const double b = std::get<double>(right.storage());
-                    if (std::isnan(a) || std::isnan(b)) return std::nullopt;
-                    return a < b ? -1 : (a > b ? 1 : 0);
-                }
-
-                const bool leftIsInteger = leftInteger != nullptr;
-                const std::int64_t integer = leftIsInteger
-                    ? *leftInteger : *rightInteger;
-                const double number = leftIsInteger
-                    ? std::get<double>(right.storage()) : std::get<double>(left.storage());
-                int integerVsNumber = 0;
-                if (std::isnan(number))
-                {
-                    return std::nullopt;
-                }
-                else if (number < static_cast<double>(std::numeric_limits<std::int64_t>::min()))
-                {
-                    integerVsNumber = 1;
-                }
-                else if (number >= -static_cast<double>(std::numeric_limits<std::int64_t>::min()))
-                {
-                    integerVsNumber = -1;
-                }
-                else
-                {
-                    const std::int64_t truncated = static_cast<std::int64_t>(number);
-                    if (integer < truncated) integerVsNumber = -1;
-                    else if (integer > truncated) integerVsNumber = 1;
-                    else
-                    {
-                        const double truncatedAsDouble = static_cast<double>(truncated);
-                        if (number > truncatedAsDouble) integerVsNumber = -1;
-                        else if (number < truncatedAsDouble) integerVsNumber = 1;
-                    }
-                }
-                return leftIsInteger ? integerVsNumber : -integerVsNumber;
+                return runtime::NumericSemantics(version).compare(left, right);
             }
 
             const std::string* leftString = std::get_if<std::string>(&left.storage());
@@ -396,12 +380,6 @@ namespace lunara::vm
             fail(callStack, location, "Values are not comparable for ordering.");
         }
 
-        [[nodiscard]] bool isIntegerMode(LuaVersion version,
-            const Value& left, const Value& right) noexcept
-        {
-            return runtime::isAtLeast(version, LuaVersion::Lua53)
-                && left.isInteger() && right.isInteger();
-        }
 
         [[nodiscard]] std::shared_ptr<UpvalueCell> makeClosedUpvalue(
             runtime::ManagedHeap& heap, Value value)
@@ -410,6 +388,11 @@ namespace lunara::vm
             cell->closedValue = std::move(value);
             return cell;
         }
+    }
+
+    bool NativeCallResult::succeeded() const noexcept
+    {
+        return !error.has_value();
     }
 
     bool ExecutionResult::succeeded() const noexcept
@@ -441,14 +424,81 @@ namespace lunara::vm
     void BytecodeInterpreter::registerNative(std::string name,
         runtime::NativeCallback callback)
     {
+        const std::string globalName = name;
+        (void)globals_->rawSet(Value(globalName),
+            createNativeFunction(std::move(name), std::move(callback)));
+    }
+
+    runtime::Value BytecodeInterpreter::createNativeFunction(
+        std::string name, runtime::NativeCallback callback)
+    {
         if (isClosed_)
         {
-            throw std::logic_error("Cannot register a native function on a closed interpreter.");
+            throw std::logic_error("Cannot create a native function on a closed interpreter.");
         }
         std::shared_ptr<runtime::NativeFunction> native = heap_.make<runtime::NativeFunction>();
-        native->name = name;
+        native->name = std::move(name);
         native->callback = std::move(callback);
-        (void)globals_->rawSet(Value(std::move(name)), Value(std::move(native)));
+        return Value(std::move(native));
+    }
+
+    NativeCallResult BytecodeInterpreter::call(
+        const runtime::Value& callable, std::span<const runtime::Value> arguments)
+    {
+        NativeCallResult result;
+        if (isClosed_)
+        {
+            result.error = RuntimeError{ "Cannot call a function on a closed interpreter.", {}, {} };
+            return result;
+        }
+        try
+        {
+            const std::vector<Value> copiedArguments(arguments.begin(), arguments.end());
+            result.values = invoke(callable, copiedArguments, {});
+        }
+        catch (const VmException& exception)
+        {
+            result.error = exception.error;
+        }
+        catch (const std::exception& exception)
+        {
+            result.error = RuntimeError{ exception.what(), {}, callStack_ };
+        }
+        catch (...)
+        {
+            result.error = RuntimeError{ "Native call raised an unknown exception.", {}, callStack_ };
+        }
+
+        if (collectionRequested_ && !isExecuting_ && !isCollecting_)
+        {
+            collectionRequested_ = false;
+            try
+            {
+                (void)collectGarbage();
+            }
+            catch (const std::exception& exception)
+            {
+                if (!result.error.has_value())
+                {
+                    result.error = RuntimeError{ exception.what(), {}, callStack_ };
+                }
+            }
+        }
+        return result;
+    }
+
+    void BytecodeInterpreter::requestGarbageCollection()
+    {
+        if (isClosed_)
+        {
+            throw std::logic_error("Cannot request collection on a closed interpreter.");
+        }
+        collectionRequested_ = true;
+        if (!isExecuting_ && !isCollecting_)
+        {
+            collectionRequested_ = false;
+            (void)collectGarbage();
+        }
     }
 
     runtime::TablePtr BytecodeInterpreter::globalEnvironment() const noexcept
@@ -586,6 +636,11 @@ namespace lunara::vm
         }
     }
 
+    std::span<const std::string> BytecodeInterpreter::currentCallStack() const noexcept
+    {
+        return callStack_;
+    }
+
     std::size_t BytecodeInterpreter::managedObjectCount() const noexcept
     {
         return heap_.objectCount();
@@ -649,14 +704,7 @@ namespace lunara::vm
             }
         }
 
-        struct ExecutionFlagReset final
-        {
-            bool& flag;
-            ~ExecutionFlagReset() { flag = false; }
-        };
-
         isExecuting_ = true;
-        const ExecutionFlagReset executionFlagReset{ isExecuting_ };
         try
         {
             result.values = executeClosure(root,
@@ -669,6 +717,22 @@ namespace lunara::vm
         catch (const std::exception& exception)
         {
             result.error = RuntimeError{ exception.what(), {}, callStack_ };
+        }
+        isExecuting_ = false;
+        if (collectionRequested_ && !isClosed_)
+        {
+            collectionRequested_ = false;
+            try
+            {
+                (void)collectGarbage();
+            }
+            catch (const std::exception& exception)
+            {
+                if (!result.error.has_value())
+                {
+                    result.error = RuntimeError{ exception.what(), {}, callStack_ };
+                }
+            }
         }
         return result;
     }
@@ -773,6 +837,7 @@ namespace lunara::vm
 
         ++currentCallDepth_;
         const FunctionPrototype& function = *closure->prototype;
+        const runtime::NumericSemantics numericSemantics(function.languageVersion);
         callStack_.push_back(function.debugName.empty() ? "<chunk>" : function.debugName);
 
         CallFrame frame;
@@ -791,13 +856,17 @@ namespace lunara::vm
         {
             if (index < arguments.size())
             {
-                frame.registers[index] = arguments[index];
+                frame.registers[index] = numericSemantics.normalize(arguments[index]);
             }
         }
         if (function.isVararg && arguments.size() > parameterCount)
         {
             frame.varargs.assign(arguments.begin() + static_cast<std::ptrdiff_t>(parameterCount),
                 arguments.end());
+            for (Value& argument : frame.varargs)
+            {
+                argument = numericSemantics.normalize(argument);
+            }
         }
         frame.top = parameterCount;
 
@@ -823,12 +892,13 @@ namespace lunara::vm
 
         const auto readReg = [&](RegisterIndex index, SourceLocation location)
         {
-            return readRegister(frame, index, callStack_, location);
+            return numericSemantics.normalize(
+                readRegister(frame, index, callStack_, location));
         };
 
         const auto writeReg = [&](RegisterIndex index, Value value, SourceLocation location)
         {
-            writeRegister(frame, index, std::move(value), callStack_, location);
+            writeRegister(frame, index, numericSemantics.normalize(value), callStack_, location);
         };
 
         const auto getUpvalue = [&](compiler::UpvalueIndex index, SourceLocation location)
@@ -1236,182 +1306,48 @@ namespace lunara::vm
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value left = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value right = readReg(registerAt(instruction.c, location, "C"), location);
-                        const bool bitwise = instruction.opcode == Opcode::BitwiseAnd
-                            || instruction.opcode == Opcode::BitwiseOr
-                            || instruction.opcode == Opcode::BitwiseXor
-                            || instruction.opcode == Opcode::ShiftLeft
-                            || instruction.opcode == Opcode::ShiftRight;
-                        const auto integerConvertible = [](const Value& value)
-                        {
-                            if (value.isInteger()) return true;
-                            const double* number = std::get_if<double>(&value.storage());
-                            return number != nullptr && std::isfinite(*number)
-                                && std::trunc(*number) == *number
-                                && *number >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
-                                && *number < -static_cast<double>(std::numeric_limits<std::int64_t>::min());
-                        };
-                        const bool primitiveOperands = left.isNumber() && right.isNumber()
-                            && (!bitwise || (integerConvertible(left) && integerConvertible(right)));
 
-                        if (bitwise && !runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
+                        runtime::NumericOperation operation = runtime::NumericOperation::Add;
+                        std::string_view event;
+                        switch (instruction.opcode)
                         {
-                            makeError(location, "Bitwise operation is unavailable in this Lua version.");
-                        }
-                        if (instruction.opcode == Opcode::FloorDivide
-                            && !runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
-                        {
-                            makeError(location, "Floor division is unavailable in this Lua version.");
+                            case Opcode::Add: operation = runtime::NumericOperation::Add; event = "add"; break;
+                            case Opcode::Subtract: operation = runtime::NumericOperation::Subtract; event = "sub"; break;
+                            case Opcode::Multiply: operation = runtime::NumericOperation::Multiply; event = "mul"; break;
+                            case Opcode::Divide: operation = runtime::NumericOperation::Divide; event = "div"; break;
+                            case Opcode::FloorDivide: operation = runtime::NumericOperation::FloorDivide; event = "idiv"; break;
+                            case Opcode::Modulo: operation = runtime::NumericOperation::Modulo; event = "mod"; break;
+                            case Opcode::Power: operation = runtime::NumericOperation::Power; event = "pow"; break;
+                            case Opcode::BitwiseAnd: operation = runtime::NumericOperation::BitwiseAnd; event = "band"; break;
+                            case Opcode::BitwiseOr: operation = runtime::NumericOperation::BitwiseOr; event = "bor"; break;
+                            case Opcode::BitwiseXor: operation = runtime::NumericOperation::BitwiseXor; event = "bxor"; break;
+                            case Opcode::ShiftLeft: operation = runtime::NumericOperation::ShiftLeft; event = "shl"; break;
+                            case Opcode::ShiftRight: operation = runtime::NumericOperation::ShiftRight; event = "shr"; break;
+                            default: makeError(location, "Unsupported arithmetic opcode.");
                         }
 
-                        Value output;
-                        if (!primitiveOperands)
+                        const runtime::NumericResult numericResult =
+                            numericSemantics.binary(operation, left, right);
+                        if (numericResult)
                         {
-                            std::string_view event;
-                            switch (instruction.opcode)
-                            {
-                                case Opcode::Add: event = "add"; break;
-                                case Opcode::Subtract: event = "sub"; break;
-                                case Opcode::Multiply: event = "mul"; break;
-                                case Opcode::Divide: event = "div"; break;
-                                case Opcode::FloorDivide: event = "idiv"; break;
-                                case Opcode::Modulo: event = "mod"; break;
-                                case Opcode::Power: event = "pow"; break;
-                                case Opcode::BitwiseAnd: event = "band"; break;
-                                case Opcode::BitwiseOr: event = "bor"; break;
-                                case Opcode::BitwiseXor: event = "bxor"; break;
-                                case Opcode::ShiftLeft: event = "shl"; break;
-                                case Opcode::ShiftRight: event = "shr"; break;
-                                default: break;
-                            }
-                            const std::optional<Value> metamethodResult =
-                                metamethods.tryBinary(event, left, right, invokeMetamethod);
-                            if (!metamethodResult.has_value())
-                            {
-                                makeError(location, "Arithmetic operation requires compatible numeric operands or a matching metamethod.");
-                            }
-                            output = *metamethodResult;
+                            writeReg(destination, numericResult.value, location);
+                            break;
                         }
-                        else
+                        if (numericResult.error == runtime::NumericError::UnsupportedOperation
+                            || numericResult.error == runtime::NumericError::DivisionByZero)
                         {
-                            const bool integerMode = isIntegerMode(function.languageVersion, left, right);
-                            switch (instruction.opcode)
-                            {
-                                case Opcode::Add:
-                                    output = integerMode
-                                        ? Value(wrapAdd(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                        : Value(numericValue(left, callStack_, location) + numericValue(right, callStack_, location));
-                                    break;
-                                case Opcode::Subtract:
-                                    output = integerMode
-                                        ? Value(wrapSubtract(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                        : Value(numericValue(left, callStack_, location) - numericValue(right, callStack_, location));
-                                    break;
-                                case Opcode::Multiply:
-                                    output = integerMode
-                                        ? Value(wrapMultiply(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                        : Value(numericValue(left, callStack_, location) * numericValue(right, callStack_, location));
-                                    break;
-                                case Opcode::Divide:
-                                    output = Value(numericValue(left, callStack_, location) / numericValue(right, callStack_, location));
-                                    break;
-                                case Opcode::FloorDivide:
-                                {
-                                    if (integerMode)
-                                    {
-                                        const std::int64_t a = std::get<std::int64_t>(left.storage());
-                                        const std::int64_t b = std::get<std::int64_t>(right.storage());
-                                        if (b == 0) makeError(location, "Integer division by zero.");
-                                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
-                                        {
-                                            output = Value(std::numeric_limits<std::int64_t>::min());
-                                        }
-                                        else
-                                        {
-                                            std::int64_t quotient = a / b;
-                                            const std::int64_t remainder = a % b;
-                                            if (remainder != 0 && ((remainder < 0) != (b < 0))) --quotient;
-                                            output = Value(quotient);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        output = Value(std::floor(numericValue(left, callStack_, location)
-                                            / numericValue(right, callStack_, location)));
-                                    }
-                                    break;
-                                }
-                                case Opcode::Modulo:
-                                {
-                                    if (integerMode)
-                                    {
-                                        const std::int64_t a = std::get<std::int64_t>(left.storage());
-                                        const std::int64_t b = std::get<std::int64_t>(right.storage());
-                                        if (b == 0) makeError(location, "Integer modulo by zero.");
-                                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
-                                        {
-                                            output = Value(std::int64_t{ 0 });
-                                        }
-                                        else
-                                        {
-                                            std::int64_t remainder = a % b;
-                                            if (remainder != 0 && ((remainder < 0) != (b < 0))) remainder += b;
-                                            output = Value(remainder);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        const double a = numericValue(left, callStack_, location);
-                                        const double b = numericValue(right, callStack_, location);
-                                        double remainder = std::fmod(a, b);
-                                        if (remainder != 0.0 && ((remainder < 0.0) != (b < 0.0))) remainder += b;
-                                        output = Value(remainder);
-                                    }
-                                    break;
-                                }
-                                case Opcode::Power:
-                                    output = Value(std::pow(numericValue(left, callStack_, location),
-                                        numericValue(right, callStack_, location)));
-                                    break;
-                                case Opcode::BitwiseAnd:
-                                case Opcode::BitwiseOr:
-                                case Opcode::BitwiseXor:
-                                case Opcode::ShiftLeft:
-                                case Opcode::ShiftRight:
-                                {
-                                    const std::int64_t a = integerValue(left, callStack_, location);
-                                    const std::int64_t b = integerValue(right, callStack_, location);
-                                    const std::uint64_t ua = std::bit_cast<std::uint64_t>(a);
-                                    const std::uint64_t ub = std::bit_cast<std::uint64_t>(b);
-                                    if (instruction.opcode == Opcode::BitwiseAnd) output = Value(std::bit_cast<std::int64_t>(ua & ub));
-                                    else if (instruction.opcode == Opcode::BitwiseOr) output = Value(std::bit_cast<std::int64_t>(ua | ub));
-                                    else if (instruction.opcode == Opcode::BitwiseXor) output = Value(std::bit_cast<std::int64_t>(ua ^ ub));
-                                    else
-                                    {
-                                        const bool leftShift = instruction.opcode == Opcode::ShiftLeft;
-                                        const std::uint64_t shift = b < 0
-                                            ? static_cast<std::uint64_t>(-(b + 1)) + 1U
-                                            : static_cast<std::uint64_t>(b);
-                                        const bool effectiveLeft = b < 0 ? !leftShift : leftShift;
-                                        if (shift >= 64U)
-                                        {
-                                            output = Value(std::int64_t{ 0 });
-                                        }
-                                        else if (effectiveLeft)
-                                        {
-                                            output = Value(std::bit_cast<std::int64_t>(ua << shift));
-                                        }
-                                        else
-                                        {
-                                            output = Value(std::bit_cast<std::int64_t>(ua >> shift));
-                                        }
-                                    }
-                                    break;
-                                }
-                                default:
-                                    makeError(location, "Unsupported arithmetic opcode.");
-                            }
+                            makeError(location, std::string(runtime::NumericSemantics::errorMessage(
+                                numericResult.error)));
                         }
-                        writeReg(destination, std::move(output), location);
+
+                        const std::optional<Value> metamethodResult =
+                            metamethods.tryBinary(event, left, right, invokeMetamethod);
+                        if (!metamethodResult.has_value())
+                        {
+                            makeError(location,
+                                "Arithmetic operation requires compatible numeric operands or a matching metamethod.");
+                        }
+                        writeReg(destination, *metamethodResult, location);
                         break;
                     }
 
@@ -1419,24 +1355,21 @@ namespace lunara::vm
                     {
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value source = readReg(registerAt(instruction.b, location, "B"), location);
-                        if (source.isNumber())
+                        const runtime::NumericResult numericResult =
+                            numericSemantics.unary(runtime::NumericOperation::Negate, source);
+                        if (numericResult)
                         {
-                            if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53) && source.isInteger())
-                            {
-                                const std::int64_t integer = std::get<std::int64_t>(source.storage());
-                                writeReg(destination, Value(wrapSubtract(0, integer)), location);
-                            }
-                            else
-                            {
-                                writeReg(destination, Value(-numericValue(source, callStack_, location)), location);
-                            }
+                            writeReg(destination, numericResult.value, location);
                         }
                         else
                         {
                             const std::optional<Value> result =
                                 metamethods.tryUnary("unm", source, invokeMetamethod);
                             if (!result.has_value())
-                                makeError(location, "Unary minus requires a number or a __unm metamethod.");
+                            {
+                                makeError(location,
+                                    "Unary minus requires a number or a __unm metamethod.");
+                            }
                             writeReg(destination, *result, location);
                         }
                         break;
@@ -1452,40 +1385,28 @@ namespace lunara::vm
 
                     case Opcode::BitwiseNot:
                     {
-                        if (!runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
-                            makeError(location, "Bitwise NOT is unavailable in this Lua version.");
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value operand = readReg(registerAt(instruction.b, location, "B"), location);
-                        if (operand.isInteger())
+                        const runtime::NumericResult numericResult =
+                            numericSemantics.unary(runtime::NumericOperation::BitwiseNot, operand);
+                        if (numericResult)
                         {
-                            const std::int64_t source = std::get<std::int64_t>(operand.storage());
-                            writeReg(destination, Value(std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(source))), location);
+                            writeReg(destination, numericResult.value, location);
                         }
-                        else if (operand.isFloat())
+                        else if (numericResult.error == runtime::NumericError::UnsupportedOperation)
                         {
-                            const double number = std::get<double>(operand.storage());
-                            if (std::isfinite(number) && std::trunc(number) == number
-                                && number >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
-                                && number < -static_cast<double>(std::numeric_limits<std::int64_t>::min()))
-                            {
-                                const std::int64_t source = static_cast<std::int64_t>(number);
-                                writeReg(destination, Value(std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(source))), location);
-                            }
-                            else
-                            {
-                                const std::optional<Value> result =
-                                    metamethods.tryUnary("bnot", operand, invokeMetamethod);
-                                if (!result.has_value())
-                                    makeError(location, "Bitwise NOT requires an integer-convertible operand or a __bnot metamethod.");
-                                writeReg(destination, *result, location);
-                            }
+                            makeError(location, std::string(runtime::NumericSemantics::errorMessage(
+                                numericResult.error)));
                         }
                         else
                         {
                             const std::optional<Value> result =
                                 metamethods.tryUnary("bnot", operand, invokeMetamethod);
                             if (!result.has_value())
-                                makeError(location, "Bitwise NOT requires an integer-convertible operand or a __bnot metamethod.");
+                            {
+                                makeError(location,
+                                    "Bitwise NOT requires an integer-convertible operand or a __bnot metamethod.");
+                            }
                             writeReg(destination, *result, location);
                         }
                         break;
@@ -1538,8 +1459,8 @@ namespace lunara::vm
                             const bool rightPrimitive = output.isString() || output.isNumber();
                             if (leftPrimitive && rightPrimitive)
                             {
-                                output = Value(concatenateValue(left, callStack_, location)
-                                    + concatenateValue(output, callStack_, location));
+                                output = Value(concatenateValue(left, function.languageVersion, callStack_, location)
+                                    + concatenateValue(output, function.languageVersion, callStack_, location));
                             }
                             else
                             {
@@ -1580,7 +1501,7 @@ namespace lunara::vm
                         else if ((left.isNumber() && right.isNumber())
                             || (left.isString() && right.isString()))
                         {
-                            const std::optional<int> order = compareValues(left, right, callStack_, location);
+                            const std::optional<int> order = compareValues(left, right, function.languageVersion, callStack_, location);
                             if (order.has_value())
                             {
                                 if (instruction.opcode == Opcode::Less) comparison = *order < 0;
@@ -1781,29 +1702,80 @@ namespace lunara::vm
                         const RegisterIndex result = registerAt(instruction.b, location, "B");
                         if (static_cast<std::size_t>(base) + 3U >= frame.registers.size())
                             makeError(location, "Numeric-for control registers exceed the frame.");
-                        const Value start = frame.registers[base];
-                        const Value limit = frame.registers[base + 1U];
-                        const Value step = frame.registers[base + 2U];
+
+                        const Value originalStart = frame.registers[base];
+                        const Value originalLimit = frame.registers[base + 1U];
+                        const Value originalStep = frame.registers[base + 2U];
                         const bool integerMode = runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53)
-                            && start.isInteger() && limit.isInteger() && step.isInteger();
+                            && originalStart.isInteger() && originalStep.isInteger();
                         bool continueLoop = false;
+
                         if (integerMode)
                         {
-                            const std::int64_t startInteger = std::get<std::int64_t>(start.storage());
-                            const std::int64_t limitInteger = std::get<std::int64_t>(limit.storage());
-                            const std::int64_t stepInteger = std::get<std::int64_t>(step.storage());
-                            continueLoop = stepInteger >= 0
-                                ? startInteger <= limitInteger : startInteger >= limitInteger;
+                            const std::int64_t start = std::get<std::int64_t>(originalStart.storage());
+                            const std::int64_t step = std::get<std::int64_t>(originalStep.storage());
+                            if (step == 0 && runtime::isAtLeast(function.languageVersion, LuaVersion::Lua54))
+                            {
+                                makeError(location, "'for' step is zero.");
+                            }
+
+                            const std::optional<IntegerForLimit> limit =
+                                integerForLimit(originalLimit, step, numericSemantics);
+                            if (!limit.has_value())
+                            {
+                                makeError(location, "'for' limit must be a number.");
+                            }
+
+                            // Integer-loop controls are canonicalized here. The limit is
+                            // rounded toward the last integer that remains inside the
+                            // original floating-point bound, as Lua does.
+                            writeReg(base, Value(start), location);
+                            writeReg(base + 1U, Value(limit->value), location);
+                            writeReg(base + 2U, Value(step), location);
+                            writeReg(base + 3U, Value(start), location);
+
+                            const bool ascending = step > 0;
+                            continueLoop = !limit->stopNow && (ascending
+                                ? start <= limit->value
+                                : start >= limit->value);
                         }
                         else
                         {
-                            const double startNumber = numericValue(start, callStack_, location);
-                            const double limitNumber = numericValue(limit, callStack_, location);
-                            const double stepNumber = numericValue(step, callStack_, location);
-                            continueLoop = stepNumber >= 0.0
-                                ? startNumber <= limitNumber : startNumber >= limitNumber;
+                            const std::optional<Value> startValue =
+                                numericForValue(originalStart, numericSemantics);
+                            const std::optional<Value> limitValue =
+                                numericForValue(originalLimit, numericSemantics);
+                            const std::optional<Value> stepValue =
+                                numericForValue(originalStep, numericSemantics);
+                            const std::optional<double> start = startValue.has_value()
+                                ? numericSemantics.toFloat(*startValue) : std::nullopt;
+                            const std::optional<double> limit = limitValue.has_value()
+                                ? numericSemantics.toFloat(*limitValue) : std::nullopt;
+                            const std::optional<double> step = stepValue.has_value()
+                                ? numericSemantics.toFloat(*stepValue) : std::nullopt;
+
+                            if (!start.has_value()) makeError(location, "'for' initial value must be a number.");
+                            if (!limit.has_value()) makeError(location, "'for' limit must be a number.");
+                            if (!step.has_value()) makeError(location, "'for' step must be a number.");
+                            if (*step == 0.0 && runtime::isAtLeast(function.languageVersion, LuaVersion::Lua54))
+                            {
+                                makeError(location, "'for' step is zero.");
+                            }
+
+                            // Lua 5.0–5.2 use one floating-point number type. Lua 5.3+
+                            // also falls back to a float loop when the initial value
+                            // or step is not an integer.
+                            writeReg(base, Value(*start), location);
+                            writeReg(base + 1U, Value(*limit), location);
+                            writeReg(base + 2U, Value(*step), location);
+                            writeReg(base + 3U, Value(*start), location);
+
+                            const bool positiveStep = runtime::isAtLeast(
+                                function.languageVersion, LuaVersion::Lua53)
+                                ? *step > 0.0 : *step >= 0.0;
+                            continueLoop = positiveStep ? *start <= *limit : *start >= *limit;
                         }
-                        frame.registers[base + 3U] = start;
+
                         writeReg(result, Value(continueLoop), location);
                         break;
                     }
@@ -1815,48 +1787,64 @@ namespace lunara::vm
                         if (static_cast<std::size_t>(base) + 3U >= frame.registers.size())
                             makeError(location, "Numeric-for control registers exceed the frame.");
                         closeUpvalueAt(base + 3U);
+
                         const Value indexValue = frame.registers[base];
                         const Value limitValue = frame.registers[base + 1U];
                         const Value stepValue = frame.registers[base + 2U];
+                        const bool integerMode = runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53)
+                            && indexValue.isInteger() && limitValue.isInteger() && stepValue.isInteger();
                         Value nextIndex;
-                        if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53)
-                            && indexValue.isInteger() && limitValue.isInteger() && stepValue.isInteger())
+                        bool continueLoop = false;
+
+                        if (integerMode)
                         {
                             const std::int64_t index = std::get<std::int64_t>(indexValue.storage());
-                            const std::int64_t step = std::get<std::int64_t>(stepValue.storage());
-                            bool overflow = false;
-                            if (step > 0 && index > std::numeric_limits<std::int64_t>::max() - step) overflow = true;
-                            if (step < 0 && index < std::numeric_limits<std::int64_t>::min() - step) overflow = true;
-                            if (overflow)
-                            {
-                                writeReg(result, Value(false), location);
-                                break;
-                            }
-                            nextIndex = Value(index + step);
-                        }
-                        else
-                        {
-                            nextIndex = Value(numericValue(indexValue, callStack_, location)
-                                + numericValue(stepValue, callStack_, location));
-                        }
-                        frame.registers[base] = nextIndex;
-                        bool continueLoop = false;
-                        if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53)
-                            && nextIndex.isInteger() && limitValue.isInteger() && stepValue.isInteger())
-                        {
-                            const std::int64_t next = std::get<std::int64_t>(nextIndex.storage());
                             const std::int64_t limit = std::get<std::int64_t>(limitValue.storage());
                             const std::int64_t step = std::get<std::int64_t>(stepValue.storage());
-                            continueLoop = step >= 0 ? next <= limit : next >= limit;
+
+                            if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua54))
+                            {
+                                // Lua 5.4+ ends an integer loop rather than wrapping
+                                // its hidden control index when the next step overflows.
+                                const bool overflow = (step > 0
+                                    && index > std::numeric_limits<std::int64_t>::max() - step)
+                                    || (step < 0
+                                    && index < std::numeric_limits<std::int64_t>::min() - step);
+                                if (overflow)
+                                {
+                                    writeReg(result, Value(false), location);
+                                    break;
+                                }
+                                nextIndex = Value(index + step);
+                            }
+                            else
+                            {
+                                // Lua 5.3 integer for-loops use the normal wrapping
+                                // integer addition rule for the hidden loop index.
+                                nextIndex = Value(wrappingIntegerAdd(index, step));
+                            }
+
+                            const std::int64_t next = std::get<std::int64_t>(nextIndex.storage());
+                            continueLoop = step > 0 ? next <= limit : limit <= next;
                         }
                         else
                         {
-                            const double next = numericValue(nextIndex, callStack_, location);
+                            const double next = numericValue(indexValue, callStack_, location)
+                                + numericValue(stepValue, callStack_, location);
                             const double limit = numericValue(limitValue, callStack_, location);
                             const double step = numericValue(stepValue, callStack_, location);
-                            continueLoop = step >= 0.0 ? next <= limit : next >= limit;
+                            nextIndex = Value(next);
+                            const bool positiveStep = runtime::isAtLeast(
+                                function.languageVersion, LuaVersion::Lua53)
+                                ? step > 0.0 : step >= 0.0;
+                            continueLoop = positiveStep ? next <= limit : next >= limit;
                         }
-                        if (continueLoop) frame.registers[base + 3U] = nextIndex;
+
+                        frame.registers[base] = nextIndex;
+                        if (continueLoop)
+                        {
+                            writeReg(base + 3U, nextIndex, location);
+                        }
                         writeReg(result, Value(continueLoop), location);
                         break;
                     }

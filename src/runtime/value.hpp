@@ -205,6 +205,8 @@ namespace lunara::runtime
     {
         std::unordered_map<TableKey, Value, TableKeyHash> entries;
         TablePtr metatable;
+        /** @brief Lua 5.0/5.1 compatibility length stored by table.setn. */
+        std::optional<std::int64_t> legacyArrayLength;
 
         /** @brief Reads a field without invoking metamethods. Missing keys return nil. */
         [[nodiscard]] Value rawGet(const Value& key) const;

@@ -69,13 +69,11 @@ namespace lunara::compiler
         std::size_t column = 1;
     };
 
-   
+    // lexeme is a view into the source passed to Lexer; keep that source alive
+    // for at least as long as any tokens that use it.
     struct Token
     {
         TokenKind kind = TokenKind::Invalid;
-
-        // lexeme is a view into the source passed to Lexer; keep that source alive
-        // for at least as long as any tokens that use it.
         std::string_view lexeme;
         SourceLocation location;
         LexError error = LexError::None;

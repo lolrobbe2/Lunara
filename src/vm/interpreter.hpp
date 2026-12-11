@@ -31,6 +31,16 @@ namespace lunara::vm
         std::uint64_t instructionLimit = 10'000'000;
     };
 
+    /** @brief Values returned by a successful protected native or bytecode call. */
+    struct NativeCallResult final
+    {
+        std::vector<runtime::Value> values;
+        std::optional<RuntimeError> error;
+
+        /** @brief Returns true when the call completed without a runtime error. */
+        [[nodiscard]] bool succeeded() const noexcept;
+    };
+
     /** @brief Values returned by a successful chunk execution. */
     struct ExecutionResult final
     {
@@ -93,6 +103,28 @@ namespace lunara::vm
         /** @brief Registers or replaces a global host function. */
         void registerNative(std::string name, runtime::NativeCallback callback);
 
+        /** @brief Creates a managed native function without inserting it into globals. */
+        [[nodiscard]] runtime::Value createNativeFunction(
+            std::string name, runtime::NativeCallback callback);
+
+        /**
+         * @brief Calls a Lua or native function and returns errors instead of propagating them.
+         *
+         * This entry point is safe to use from native callbacks such as pcall,
+         * xpcall, table.sort comparators, and package loaders. Nested calls share
+         * the interpreter's call-depth and instruction limits.
+         *
+         * @param callable Function or callable value.
+         * @param arguments Arguments passed to the callable.
+         * @return Call results or the captured runtime error.
+         */
+        [[nodiscard]] NativeCallResult call(
+            const runtime::Value& callable,
+            std::span<const runtime::Value> arguments = {});
+
+        /** @brief Requests a full collection at the next VM safepoint. */
+        void requestGarbageCollection();
+
         /** @brief Gets the persistent global environment table. */
         [[nodiscard]] runtime::TablePtr globalEnvironment() const noexcept;
 
@@ -130,6 +162,9 @@ namespace lunara::vm
          */
         [[nodiscard]] runtime::GarbageCollectionStats collectGarbage();
 
+        /** @brief Returns the current VM/native call stack from outermost to innermost. */
+        [[nodiscard]] std::span<const std::string> currentCallStack() const noexcept;
+
         /** @brief Returns the number of registered managed objects still alive. */
         [[nodiscard]] std::size_t managedObjectCount() const noexcept;
 
@@ -143,6 +178,7 @@ namespace lunara::vm
         std::size_t currentCallDepth_ = 0;
         bool isExecuting_ = false;
         bool isCollecting_ = false;
+        bool collectionRequested_ = false;
         bool isClosed_ = false;
         std::vector<std::string> callStack_;
 

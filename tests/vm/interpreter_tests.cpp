@@ -535,10 +535,11 @@ TEST_CASE("Interpreter applies Lua floor division to negative integers", "[vm][a
 {
     FunctionPrototype function;
     function.maxRegisterCount = 3;
-    function.constants = { lunara::compiler::NumberConstant{ "-7" },
+    function.constants = { lunara::compiler::NumberConstant{ "7" },
         lunara::compiler::NumberConstant{ "3" } };
     function.instructions = {
         makeInstruction(Opcode::LoadConstant, Operand::reg(0), Operand::constant(0)),
+        makeInstruction(Opcode::Negate, Operand::reg(0), Operand::reg(0)),
         makeInstruction(Opcode::LoadConstant, Operand::reg(1), Operand::constant(1)),
         makeInstruction(Opcode::FloorDivide, Operand::reg(2), Operand::reg(0), Operand::reg(1)),
         makeInstruction(Opcode::Return, Operand::reg(2), Operand::immediate(1))

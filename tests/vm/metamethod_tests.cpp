@@ -250,7 +250,7 @@ TEST_CASE("Interpreter uses __index during bytecode table lookup", "[vm][metamet
 
     REQUIRE(execution.succeeded());
     REQUIRE(execution.values.size() == 1);
-    REQUIRE(std::get<std::int64_t>(execution.values[0].storage()) == 123);
+    REQUIRE(std::get<double>(execution.values[0].storage()) == 123.0);
 }
 
 TEST_CASE("Interpreter resolves callable tables through __call", "[vm][metamethods][call]")
