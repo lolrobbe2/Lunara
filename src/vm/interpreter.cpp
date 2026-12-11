@@ -1,4 +1,5 @@
 #include <vm/interpreter.hpp>
+#include <runtime/metamethods.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -472,7 +473,39 @@ namespace lunara::vm
         const runtime::Value& callable, const std::vector<runtime::Value>& arguments,
         compiler::SourceLocation location)
     {
-        if (runtime::NativeFunctionPtr native = callable.asNativeFunction())
+        // Resolve __call chains before entering the native/bytecode call path.
+        // Each non-function table is prepended to the arguments as Lua's self
+        // parameter. The limit prevents cyclic __call definitions from recursing
+        // indefinitely before a real function is reached.
+        Value target = callable;
+        std::vector<Value> actualArguments = arguments;
+        constexpr std::size_t MaximumCallMetamethodDepth = 200;
+        std::size_t callMetamethodDepth = 0;
+
+        while (!target.isClosure() && !target.isNativeFunction())
+        {
+            const runtime::TablePtr table = target.asTable();
+            if (!table || !table->metatable)
+            {
+                fail(callStack_, location, "Attempt to call a non-function value.");
+            }
+
+            const Value callHandler = table->metatable->rawGet(Value(std::string("__call")));
+            if (callHandler.isNil())
+            {
+                fail(callStack_, location, "Attempt to call a non-function value.");
+            }
+            if (callMetamethodDepth >= MaximumCallMetamethodDepth)
+            {
+                fail(callStack_, location, "Metamethod chain too long while resolving __call.");
+            }
+
+            actualArguments.insert(actualArguments.begin(), target);
+            target = callHandler;
+            ++callMetamethodDepth;
+        }
+
+        if (runtime::NativeFunctionPtr native = target.asNativeFunction())
         {
             if (!native->callback)
             {
@@ -486,7 +519,7 @@ namespace lunara::vm
             callStack_.push_back(native->name.empty() ? "<native>" : native->name);
             try
             {
-                std::vector<runtime::Value> results = native->callback(arguments);
+                std::vector<runtime::Value> results = native->callback(actualArguments);
                 callStack_.pop_back();
                 --currentCallDepth_;
                 return results;
@@ -513,9 +546,9 @@ namespace lunara::vm
             }
         }
 
-        if (runtime::ClosurePtr closure = callable.asClosure())
+        if (runtime::ClosurePtr closure = target.asClosure())
         {
-            return executeClosure(closure, arguments, location);
+            return executeClosure(closure, actualArguments, location);
         }
 
         fail(callStack_, location, "Attempt to call a non-function value.");
@@ -614,6 +647,29 @@ namespace lunara::vm
             }
         };
 
+        const auto isCallableValue = [](Value candidate)
+        {
+            constexpr std::size_t MaximumCallMetamethodDepth = 200;
+            for (std::size_t depth = 0; depth < MaximumCallMetamethodDepth; ++depth)
+            {
+                if (candidate.isClosure() || candidate.isNativeFunction())
+                {
+                    return true;
+                }
+                const runtime::TablePtr table = candidate.asTable();
+                if (!table || !table->metatable)
+                {
+                    return false;
+                }
+                candidate = table->metatable->rawGet(Value(std::string("__call")));
+                if (candidate.isNil())
+                {
+                    return false;
+                }
+            }
+            return false;
+        };
+
         const auto closeFrom = [&](RegisterIndex first, const Value& errorValue,
                                    SourceLocation location, auto&& invokeReference)
         {
@@ -657,7 +713,7 @@ namespace lunara::vm
                         makeError(location, "To-be-closed value lost its __close metamethod.");
                     }
                     const Value closeMethod = table->metatable->rawGet(Value(std::string("__close")));
-                    if (!closeMethod.isClosure() && !closeMethod.isNativeFunction())
+                    if (!isCallableValue(closeMethod))
                     {
                         makeError(location, "The __close metamethod is not callable.");
                     }
@@ -743,6 +799,36 @@ namespace lunara::vm
                 const Instruction& instruction = function.instructions[frame.pc];
                 const SourceLocation location = instruction.location;
                 ++frame.pc;
+
+                const runtime::MetamethodDispatcher metamethods(function.languageVersion);
+                const runtime::MetamethodDispatcher::Invoker invokeMetamethod =
+                    [this, location](const Value& callable, const std::vector<Value>& values)
+                    {
+                        return invoke(callable, values, location);
+                    };
+                const auto getIndex = [&](const Value& object, const Value& key) -> Value
+                {
+                    try
+                    {
+                        return metamethods.get(object, key, invokeMetamethod);
+                    }
+                    catch (const std::runtime_error& error)
+                    {
+                        makeError(location, error.what());
+                    }
+                    return Value::nil();
+                };
+                const auto setIndex = [&](const Value& object, const Value& key, Value value)
+                {
+                    try
+                    {
+                        metamethods.set(object, key, std::move(value), invokeMetamethod);
+                    }
+                    catch (const std::runtime_error& error)
+                    {
+                        makeError(location, error.what());
+                    }
+                };
 
                 switch (instruction.opcode)
                 {
@@ -853,7 +939,7 @@ namespace lunara::vm
                             makeError(location, "GLOBAL name constant must be a string.");
                         }
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
-                        writeReg(destination, globals_->rawGet(name), location);
+                        writeReg(destination, getIndex(Value(globals_), name), location);
                         break;
                     }
 
@@ -869,53 +955,43 @@ namespace lunara::vm
                             makeError(location, "GLOBAL name constant must be a string.");
                         }
                         const RegisterIndex source = registerAt(instruction.b, location, "B");
-                        if (!globals_->rawSet(name, readReg(source, location)))
-                        {
-                            makeError(location, "Invalid global variable key.");
-                        }
+                        setIndex(Value(globals_), name, readReg(source, location));
                         break;
                     }
 
                     case Opcode::GetTable:
                     {
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
-                        const Value tableValue = readReg(registerAt(instruction.b, location, "B"), location);
+                        const Value object = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value key = readReg(registerAt(instruction.c, location, "C"), location);
-                        const runtime::TablePtr table = tableValue.asTable();
-                        if (!table) makeError(location, "Table indexing requires a table value in this interpreter stage.");
-                        if (!runtime::TableKey::fromValue(key).has_value())
-                            makeError(location, "Nil or NaN is not a valid table key.");
-                        writeReg(destination, table->rawGet(key), location);
+                        writeReg(destination, getIndex(object, key), location);
                         break;
                     }
 
                     case Opcode::SetTable:
                     {
-                        const runtime::TablePtr table = readReg(registerAt(instruction.a, location, "A"), location).asTable();
+                        const Value object = readReg(registerAt(instruction.a, location, "A"), location);
                         const Value key = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value value = readReg(registerAt(instruction.c, location, "C"), location);
-                        if (!table) makeError(location, "Table assignment requires a table value in this interpreter stage.");
-                        if (!table->rawSet(key, value)) makeError(location, "Nil or NaN is not a valid table key.");
+                        setIndex(object, key, value);
                         break;
                     }
 
                     case Opcode::GetField:
                     {
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
-                        const runtime::TablePtr table = readReg(registerAt(instruction.b, location, "B"), location).asTable();
+                        const Value object = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value key = getConstant(constantOperand(instruction.c, callStack_, location, "C"), location);
-                        if (!table) makeError(location, "Field access requires a table value in this interpreter stage.");
-                        writeReg(destination, table->rawGet(key), location);
+                        writeReg(destination, getIndex(object, key), location);
                         break;
                     }
 
                     case Opcode::SetField:
                     {
-                        const runtime::TablePtr table = readReg(registerAt(instruction.a, location, "A"), location).asTable();
+                        const Value object = readReg(registerAt(instruction.a, location, "A"), location);
                         const Value key = getConstant(constantOperand(instruction.b, callStack_, location, "B"), location);
                         const Value value = readReg(registerAt(instruction.c, location, "C"), location);
-                        if (!table) makeError(location, "Field assignment requires a table value in this interpreter stage.");
-                        if (!table->rawSet(key, value)) makeError(location, "Invalid table field key.");
+                        setIndex(object, key, value);
                         break;
                     }
 
@@ -931,11 +1007,9 @@ namespace lunara::vm
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value receiver = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value key = getConstant(constantOperand(instruction.c, callStack_, location, "C"), location);
-                        const runtime::TablePtr table = receiver.asTable();
-                        if (!table) makeError(location, "Method lookup requires a table receiver in this interpreter stage.");
                         if (static_cast<std::size_t>(destination) + 1U >= frame.registers.size())
                             makeError(location, "SELF receiver register exceeds the frame.");
-                        frame.registers[destination] = table->rawGet(key);
+                        frame.registers[destination] = getIndex(receiver, key);
                         frame.registers[destination + 1U] = receiver;
                         frame.top = std::max(frame.top, static_cast<std::size_t>(destination) + 2U);
                         break;
@@ -957,128 +1031,180 @@ namespace lunara::vm
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value left = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value right = readReg(registerAt(instruction.c, location, "C"), location);
-                        const bool integerMode = isIntegerMode(function.languageVersion, left, right);
-                        Value output;
-
-                        switch (instruction.opcode)
+                        const bool bitwise = instruction.opcode == Opcode::BitwiseAnd
+                            || instruction.opcode == Opcode::BitwiseOr
+                            || instruction.opcode == Opcode::BitwiseXor
+                            || instruction.opcode == Opcode::ShiftLeft
+                            || instruction.opcode == Opcode::ShiftRight;
+                        const auto integerConvertible = [](const Value& value)
                         {
-                            case Opcode::Add:
-                                output = integerMode
-                                    ? Value(wrapAdd(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                    : Value(numericValue(left, callStack_, location) + numericValue(right, callStack_, location));
-                                break;
-                            case Opcode::Subtract:
-                                output = integerMode
-                                    ? Value(wrapSubtract(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                    : Value(numericValue(left, callStack_, location) - numericValue(right, callStack_, location));
-                                break;
-                            case Opcode::Multiply:
-                                output = integerMode
-                                    ? Value(wrapMultiply(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
-                                    : Value(numericValue(left, callStack_, location) * numericValue(right, callStack_, location));
-                                break;
-                            case Opcode::Divide:
-                                output = Value(numericValue(left, callStack_, location) / numericValue(right, callStack_, location));
-                                break;
-                            case Opcode::FloorDivide:
+                            if (value.isInteger()) return true;
+                            const double* number = std::get_if<double>(&value.storage());
+                            return number != nullptr && std::isfinite(*number)
+                                && std::trunc(*number) == *number
+                                && *number >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
+                                && *number < -static_cast<double>(std::numeric_limits<std::int64_t>::min());
+                        };
+                        const bool primitiveOperands = left.isNumber() && right.isNumber()
+                            && (!bitwise || (integerConvertible(left) && integerConvertible(right)));
+
+                        if (bitwise && !runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
+                        {
+                            makeError(location, "Bitwise operation is unavailable in this Lua version.");
+                        }
+                        if (instruction.opcode == Opcode::FloorDivide
+                            && !runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
+                        {
+                            makeError(location, "Floor division is unavailable in this Lua version.");
+                        }
+
+                        Value output;
+                        if (!primitiveOperands)
+                        {
+                            std::string_view event;
+                            switch (instruction.opcode)
                             {
-                                if (!runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
-                                    makeError(location, "Floor division is unavailable in this Lua version.");
-                                if (integerMode)
-                                {
-                                    const std::int64_t a = std::get<std::int64_t>(left.storage());
-                                    const std::int64_t b = std::get<std::int64_t>(right.storage());
-                                    if (b == 0) makeError(location, "Integer division by zero.");
-                                    if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
-                                    {
-                                        output = Value(std::numeric_limits<std::int64_t>::min());
-                                    }
-                                    else
-                                    {
-                                        std::int64_t quotient = a / b;
-                                        const std::int64_t remainder = a % b;
-                                        if (remainder != 0 && ((remainder < 0) != (b < 0))) --quotient;
-                                        output = Value(quotient);
-                                    }
-                                }
-                                else
-                                {
-                                    output = Value(std::floor(numericValue(left, callStack_, location)
-                                        / numericValue(right, callStack_, location)));
-                                }
-                                break;
+                                case Opcode::Add: event = "add"; break;
+                                case Opcode::Subtract: event = "sub"; break;
+                                case Opcode::Multiply: event = "mul"; break;
+                                case Opcode::Divide: event = "div"; break;
+                                case Opcode::FloorDivide: event = "idiv"; break;
+                                case Opcode::Modulo: event = "mod"; break;
+                                case Opcode::Power: event = "pow"; break;
+                                case Opcode::BitwiseAnd: event = "band"; break;
+                                case Opcode::BitwiseOr: event = "bor"; break;
+                                case Opcode::BitwiseXor: event = "bxor"; break;
+                                case Opcode::ShiftLeft: event = "shl"; break;
+                                case Opcode::ShiftRight: event = "shr"; break;
+                                default: break;
                             }
-                            case Opcode::Modulo:
+                            const std::optional<Value> metamethodResult =
+                                metamethods.tryBinary(event, left, right, invokeMetamethod);
+                            if (!metamethodResult.has_value())
                             {
-                                if (integerMode)
+                                makeError(location, "Arithmetic operation requires compatible numeric operands or a matching metamethod.");
+                            }
+                            output = *metamethodResult;
+                        }
+                        else
+                        {
+                            const bool integerMode = isIntegerMode(function.languageVersion, left, right);
+                            switch (instruction.opcode)
+                            {
+                                case Opcode::Add:
+                                    output = integerMode
+                                        ? Value(wrapAdd(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
+                                        : Value(numericValue(left, callStack_, location) + numericValue(right, callStack_, location));
+                                    break;
+                                case Opcode::Subtract:
+                                    output = integerMode
+                                        ? Value(wrapSubtract(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
+                                        : Value(numericValue(left, callStack_, location) - numericValue(right, callStack_, location));
+                                    break;
+                                case Opcode::Multiply:
+                                    output = integerMode
+                                        ? Value(wrapMultiply(std::get<std::int64_t>(left.storage()), std::get<std::int64_t>(right.storage())))
+                                        : Value(numericValue(left, callStack_, location) * numericValue(right, callStack_, location));
+                                    break;
+                                case Opcode::Divide:
+                                    output = Value(numericValue(left, callStack_, location) / numericValue(right, callStack_, location));
+                                    break;
+                                case Opcode::FloorDivide:
                                 {
-                                    const std::int64_t a = std::get<std::int64_t>(left.storage());
-                                    const std::int64_t b = std::get<std::int64_t>(right.storage());
-                                    if (b == 0) makeError(location, "Integer modulo by zero.");
-                                    if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
+                                    if (integerMode)
                                     {
-                                        output = Value(std::int64_t{ 0 });
+                                        const std::int64_t a = std::get<std::int64_t>(left.storage());
+                                        const std::int64_t b = std::get<std::int64_t>(right.storage());
+                                        if (b == 0) makeError(location, "Integer division by zero.");
+                                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
+                                        {
+                                            output = Value(std::numeric_limits<std::int64_t>::min());
+                                        }
+                                        else
+                                        {
+                                            std::int64_t quotient = a / b;
+                                            const std::int64_t remainder = a % b;
+                                            if (remainder != 0 && ((remainder < 0) != (b < 0))) --quotient;
+                                            output = Value(quotient);
+                                        }
                                     }
                                     else
                                     {
-                                        std::int64_t remainder = a % b;
-                                        if (remainder != 0 && ((remainder < 0) != (b < 0))) remainder += b;
+                                        output = Value(std::floor(numericValue(left, callStack_, location)
+                                            / numericValue(right, callStack_, location)));
+                                    }
+                                    break;
+                                }
+                                case Opcode::Modulo:
+                                {
+                                    if (integerMode)
+                                    {
+                                        const std::int64_t a = std::get<std::int64_t>(left.storage());
+                                        const std::int64_t b = std::get<std::int64_t>(right.storage());
+                                        if (b == 0) makeError(location, "Integer modulo by zero.");
+                                        if (a == std::numeric_limits<std::int64_t>::min() && b == -1)
+                                        {
+                                            output = Value(std::int64_t{ 0 });
+                                        }
+                                        else
+                                        {
+                                            std::int64_t remainder = a % b;
+                                            if (remainder != 0 && ((remainder < 0) != (b < 0))) remainder += b;
+                                            output = Value(remainder);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        const double a = numericValue(left, callStack_, location);
+                                        const double b = numericValue(right, callStack_, location);
+                                        double remainder = std::fmod(a, b);
+                                        if (remainder != 0.0 && ((remainder < 0.0) != (b < 0.0))) remainder += b;
                                         output = Value(remainder);
                                     }
+                                    break;
                                 }
-                                else
+                                case Opcode::Power:
+                                    output = Value(std::pow(numericValue(left, callStack_, location),
+                                        numericValue(right, callStack_, location)));
+                                    break;
+                                case Opcode::BitwiseAnd:
+                                case Opcode::BitwiseOr:
+                                case Opcode::BitwiseXor:
+                                case Opcode::ShiftLeft:
+                                case Opcode::ShiftRight:
                                 {
-                                    const double a = numericValue(left, callStack_, location);
-                                    const double b = numericValue(right, callStack_, location);
-                                    double remainder = std::fmod(a, b);
-                                    if (remainder != 0.0 && ((remainder < 0.0) != (b < 0.0))) remainder += b;
-                                    output = Value(remainder);
-                                }
-                                break;
-                            }
-                            case Opcode::Power:
-                                output = Value(std::pow(numericValue(left, callStack_, location),
-                                    numericValue(right, callStack_, location)));
-                                break;
-                            case Opcode::BitwiseAnd:
-                            case Opcode::BitwiseOr:
-                            case Opcode::BitwiseXor:
-                            case Opcode::ShiftLeft:
-                            case Opcode::ShiftRight:
-                            {
-                                if (!runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
-                                    makeError(location, "Bitwise operation is unavailable in this Lua version.");
-                                const std::int64_t a = integerValue(left, callStack_, location);
-                                const std::int64_t b = integerValue(right, callStack_, location);
-                                const std::uint64_t ua = std::bit_cast<std::uint64_t>(a);
-                                const std::uint64_t ub = std::bit_cast<std::uint64_t>(b);
-                                if (instruction.opcode == Opcode::BitwiseAnd) output = Value(std::bit_cast<std::int64_t>(ua & ub));
-                                else if (instruction.opcode == Opcode::BitwiseOr) output = Value(std::bit_cast<std::int64_t>(ua | ub));
-                                else if (instruction.opcode == Opcode::BitwiseXor) output = Value(std::bit_cast<std::int64_t>(ua ^ ub));
-                                else
-                                {
-                                    const bool leftShift = instruction.opcode == Opcode::ShiftLeft;
-                                    const std::uint64_t shift = b < 0
-                                        ? static_cast<std::uint64_t>(-(b + 1)) + 1U
-                                        : static_cast<std::uint64_t>(b);
-                                    const bool effectiveLeft = b < 0 ? !leftShift : leftShift;
-                                    if (shift >= 64U)
-                                    {
-                                        output = Value(std::int64_t{ 0 });
-                                    }
-                                    else if (effectiveLeft)
-                                    {
-                                        output = Value(std::bit_cast<std::int64_t>(ua << shift));
-                                    }
+                                    const std::int64_t a = integerValue(left, callStack_, location);
+                                    const std::int64_t b = integerValue(right, callStack_, location);
+                                    const std::uint64_t ua = std::bit_cast<std::uint64_t>(a);
+                                    const std::uint64_t ub = std::bit_cast<std::uint64_t>(b);
+                                    if (instruction.opcode == Opcode::BitwiseAnd) output = Value(std::bit_cast<std::int64_t>(ua & ub));
+                                    else if (instruction.opcode == Opcode::BitwiseOr) output = Value(std::bit_cast<std::int64_t>(ua | ub));
+                                    else if (instruction.opcode == Opcode::BitwiseXor) output = Value(std::bit_cast<std::int64_t>(ua ^ ub));
                                     else
                                     {
-                                        output = Value(std::bit_cast<std::int64_t>(ua >> shift));
+                                        const bool leftShift = instruction.opcode == Opcode::ShiftLeft;
+                                        const std::uint64_t shift = b < 0
+                                            ? static_cast<std::uint64_t>(-(b + 1)) + 1U
+                                            : static_cast<std::uint64_t>(b);
+                                        const bool effectiveLeft = b < 0 ? !leftShift : leftShift;
+                                        if (shift >= 64U)
+                                        {
+                                            output = Value(std::int64_t{ 0 });
+                                        }
+                                        else if (effectiveLeft)
+                                        {
+                                            output = Value(std::bit_cast<std::int64_t>(ua << shift));
+                                        }
+                                        else
+                                        {
+                                            output = Value(std::bit_cast<std::int64_t>(ua >> shift));
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
+                                default:
+                                    makeError(location, "Unsupported arithmetic opcode.");
                             }
-                            default:
-                                makeError(location, "Unsupported arithmetic opcode.");
                         }
                         writeReg(destination, std::move(output), location);
                         break;
@@ -1088,14 +1214,25 @@ namespace lunara::vm
                     {
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
                         const Value source = readReg(registerAt(instruction.b, location, "B"), location);
-                        if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53) && source.isInteger())
+                        if (source.isNumber())
                         {
-                            const std::int64_t integer = std::get<std::int64_t>(source.storage());
-                            writeReg(destination, Value(wrapSubtract(0, integer)), location);
+                            if (runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53) && source.isInteger())
+                            {
+                                const std::int64_t integer = std::get<std::int64_t>(source.storage());
+                                writeReg(destination, Value(wrapSubtract(0, integer)), location);
+                            }
+                            else
+                            {
+                                writeReg(destination, Value(-numericValue(source, callStack_, location)), location);
+                            }
                         }
                         else
                         {
-                            writeReg(destination, Value(-numericValue(source, callStack_, location)), location);
+                            const std::optional<Value> result =
+                                metamethods.tryUnary("unm", source, invokeMetamethod);
+                            if (!result.has_value())
+                                makeError(location, "Unary minus requires a number or a __unm metamethod.");
+                            writeReg(destination, *result, location);
                         }
                         break;
                     }
@@ -1113,9 +1250,39 @@ namespace lunara::vm
                         if (!runtime::isAtLeast(function.languageVersion, LuaVersion::Lua53))
                             makeError(location, "Bitwise NOT is unavailable in this Lua version.");
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
-                        const std::int64_t source = integerValue(
-                            readReg(registerAt(instruction.b, location, "B"), location), callStack_, location);
-                        writeReg(destination, Value(std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(source))), location);
+                        const Value operand = readReg(registerAt(instruction.b, location, "B"), location);
+                        if (operand.isInteger())
+                        {
+                            const std::int64_t source = std::get<std::int64_t>(operand.storage());
+                            writeReg(destination, Value(std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(source))), location);
+                        }
+                        else if (operand.isFloat())
+                        {
+                            const double number = std::get<double>(operand.storage());
+                            if (std::isfinite(number) && std::trunc(number) == number
+                                && number >= static_cast<double>(std::numeric_limits<std::int64_t>::min())
+                                && number < -static_cast<double>(std::numeric_limits<std::int64_t>::min()))
+                            {
+                                const std::int64_t source = static_cast<std::int64_t>(number);
+                                writeReg(destination, Value(std::bit_cast<std::int64_t>(~std::bit_cast<std::uint64_t>(source))), location);
+                            }
+                            else
+                            {
+                                const std::optional<Value> result =
+                                    metamethods.tryUnary("bnot", operand, invokeMetamethod);
+                                if (!result.has_value())
+                                    makeError(location, "Bitwise NOT requires an integer-convertible operand or a __bnot metamethod.");
+                                writeReg(destination, *result, location);
+                            }
+                        }
+                        else
+                        {
+                            const std::optional<Value> result =
+                                metamethods.tryUnary("bnot", operand, invokeMetamethod);
+                            if (!result.has_value())
+                                makeError(location, "Bitwise NOT requires an integer-convertible operand or a __bnot metamethod.");
+                            writeReg(destination, *result, location);
+                        }
                         break;
                     }
 
@@ -1127,13 +1294,22 @@ namespace lunara::vm
                         {
                             writeReg(destination, Value(static_cast<std::int64_t>(text->size())), location);
                         }
-                        else if (runtime::TablePtr table = source.asTable())
-                        {
-                            writeReg(destination, Value(static_cast<std::int64_t>(table->rawLength())), location);
-                        }
                         else
                         {
-                            makeError(location, "Length operator requires a string or table in this interpreter stage.");
+                            const std::optional<Value> metamethodResult =
+                                metamethods.tryLength(source, invokeMetamethod);
+                            if (metamethodResult.has_value())
+                            {
+                                writeReg(destination, *metamethodResult, location);
+                            }
+                            else if (runtime::TablePtr table = source.asTable())
+                            {
+                                writeReg(destination, Value(static_cast<std::int64_t>(table->rawLength())), location);
+                            }
+                            else
+                            {
+                                makeError(location, "Length operator requires a string, table, or applicable __len metamethod.");
+                            }
                         }
                         break;
                     }
@@ -1145,12 +1321,31 @@ namespace lunara::vm
                         const RegisterIndex last = registerAt(instruction.c, location, "C");
                         if (first > last || last >= frame.registers.size())
                             makeError(location, "Invalid CONCAT register range.");
-                        std::string concatenated;
-                        for (RegisterIndex index = first; index <= last; ++index)
+
+                        // Concatenation is right-associative in Lua. Reduce the
+                        // register range from right to left so metamethod calls
+                        // preserve the source-language grouping.
+                        Value output = readReg(last, location);
+                        for (RegisterIndex index = last; index > first; --index)
                         {
-                            concatenated += concatenateValue(readReg(index, location), callStack_, location);
+                            const Value left = readReg(index - 1U, location);
+                            const bool leftPrimitive = left.isString() || left.isNumber();
+                            const bool rightPrimitive = output.isString() || output.isNumber();
+                            if (leftPrimitive && rightPrimitive)
+                            {
+                                output = Value(concatenateValue(left, callStack_, location)
+                                    + concatenateValue(output, callStack_, location));
+                            }
+                            else
+                            {
+                                const std::optional<Value> result =
+                                    metamethods.tryBinary("concat", left, output, invokeMetamethod);
+                                if (!result.has_value())
+                                    makeError(location, "Concatenation requires strings, numbers, or a __concat metamethod.");
+                                output = *result;
+                            }
                         }
-                        writeReg(destination, Value(std::move(concatenated)), location);
+                        writeReg(destination, std::move(output), location);
                         break;
                     }
 
@@ -1165,27 +1360,55 @@ namespace lunara::vm
                         const Value left = readReg(registerAt(instruction.b, location, "B"), location);
                         const Value right = readReg(registerAt(instruction.c, location, "C"), location);
                         bool comparison = false;
-                        switch (instruction.opcode)
+
+                        if (instruction.opcode == Opcode::Equal || instruction.opcode == Opcode::NotEqual)
                         {
-                            case Opcode::Equal: comparison = runtime::valueEquals(left, right); break;
-                            case Opcode::NotEqual: comparison = !runtime::valueEquals(left, right); break;
-                            case Opcode::Less:
-                            case Opcode::LessEqual:
-                            case Opcode::Greater:
-                            case Opcode::GreaterEqual:
+                            comparison = runtime::valueEquals(left, right);
+                            if (!comparison)
                             {
-                                const std::optional<int> order = compareValues(left, right, callStack_, location);
-                                if (order.has_value())
-                                {
-                                    if (instruction.opcode == Opcode::Less) comparison = *order < 0;
-                                    else if (instruction.opcode == Opcode::LessEqual) comparison = *order <= 0;
-                                    else if (instruction.opcode == Opcode::Greater) comparison = *order > 0;
-                                    else comparison = *order >= 0;
-                                }
-                                break;
+                                const std::optional<bool> metamethodResult =
+                                    metamethods.tryEqual(left, right, invokeMetamethod);
+                                if (metamethodResult.has_value()) comparison = *metamethodResult;
                             }
-                            default: break;
+                            if (instruction.opcode == Opcode::NotEqual) comparison = !comparison;
                         }
+                        else if ((left.isNumber() && right.isNumber())
+                            || (left.isString() && right.isString()))
+                        {
+                            const std::optional<int> order = compareValues(left, right, callStack_, location);
+                            if (order.has_value())
+                            {
+                                if (instruction.opcode == Opcode::Less) comparison = *order < 0;
+                                else if (instruction.opcode == Opcode::LessEqual) comparison = *order <= 0;
+                                else if (instruction.opcode == Opcode::Greater) comparison = *order > 0;
+                                else comparison = *order >= 0;
+                            }
+                        }
+                        else
+                        {
+                            std::optional<bool> metamethodResult;
+                            if (instruction.opcode == Opcode::Less)
+                            {
+                                metamethodResult = metamethods.tryLess(left, right, invokeMetamethod);
+                            }
+                            else if (instruction.opcode == Opcode::Greater)
+                            {
+                                metamethodResult = metamethods.tryLess(right, left, invokeMetamethod);
+                            }
+                            else if (instruction.opcode == Opcode::LessEqual)
+                            {
+                                metamethodResult = metamethods.tryLessEqual(left, right, invokeMetamethod);
+                            }
+                            else
+                            {
+                                metamethodResult = metamethods.tryLessEqual(right, left, invokeMetamethod);
+                            }
+
+                            if (!metamethodResult.has_value())
+                                makeError(location, "Values are not order-comparable and have no matching comparison metamethod.");
+                            comparison = *metamethodResult;
+                        }
+
                         writeReg(destination, Value(comparison), location);
                         break;
                     }
@@ -1526,7 +1749,7 @@ namespace lunara::vm
                             if (!table || !table->metatable)
                                 makeError(location, "To-be-closed value must provide a __close metamethod.");
                             const Value closeMethod = table->metatable->rawGet(Value(std::string("__close")));
-                            if (!closeMethod.isClosure() && !closeMethod.isNativeFunction())
+                            if (!isCallableValue(closeMethod))
                                 makeError(location, "To-be-closed value has no callable __close metamethod.");
                         }
                         frame.toBeClosed.push_back(index);

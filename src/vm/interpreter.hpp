@@ -47,9 +47,11 @@ namespace lunara::vm
      * chunks. The supplied chunk selects language semantics through its
      * LuaVersion field.
      *
-     * The initial runtime implements primitive values, raw tables, closures,
-     * upvalues, native callbacks and the core instruction set. General Lua
-     * metamethods and the standard library are not included in this stage.
+     * The runtime implements primitive values, tables, table metatables,
+     * closures, upvalues, native callbacks, and the core instruction set.
+     * General table metamethod dispatch is provided by the runtime. Type-wide
+     * metatables, userdata, coroutines, standard libraries, and cycle-collecting
+     * garbage collection are separate runtime milestones.
      */
     class BytecodeInterpreter final
     {

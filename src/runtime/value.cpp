@@ -5,6 +5,7 @@
 #include <limits>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -28,6 +29,15 @@ namespace lunara::runtime
     Value::Value(std::string value)
         : storage_(std::move(value))
     {
+    }
+
+    Value::Value(const char* value)
+    {
+        if (value == nullptr)
+        {
+            throw std::invalid_argument("A string Value cannot be constructed from a null pointer.");
+        }
+        storage_ = std::string(value);
     }
 
     Value::Value(TablePtr value) noexcept

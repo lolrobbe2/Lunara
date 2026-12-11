@@ -12,15 +12,14 @@ project "lunara-vm"
 
     includedirs
     {
-        "../../include",
         ".."
     }
 
     vpaths
     {
         ["Include"] = {
-            "../../include/vm/**.h",
-            "../../include/vm/**.hpp"
+            "**.h",
+            "**.hpp"
         },
 
         ["Source"] = {
@@ -30,8 +29,6 @@ project "lunara-vm"
 
     files
     {
-        "../../include/vm/**.h",
-        "../../include/vm/**.hpp",
         "**.h",
         "**.hpp",
         "**.cpp"

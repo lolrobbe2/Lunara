@@ -293,7 +293,7 @@ TEST_CASE("Interpreter reports attempts to index non-tables", "[vm][errors]")
 
     REQUIRE_FALSE(result.succeeded());
     REQUIRE(result.error.has_value());
-    REQUIRE(result.error->message.find("Table indexing requires a table") != std::string::npos);
+    REQUIRE(result.error->message.find("non-table value") != std::string::npos);
 }
 
 TEST_CASE("Interpreter enforces the configured instruction budget", "[vm][limits]")

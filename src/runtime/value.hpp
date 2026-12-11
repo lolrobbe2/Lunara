@@ -51,6 +51,8 @@ namespace lunara::runtime
         Value(double value) noexcept;
         /** @brief Constructs an owned byte string. */
         Value(std::string value);
+        /** @brief Constructs an owned byte string from a non-null C string. */
+        explicit Value(const char* value);
         /** @brief Constructs a table reference. */
         Value(TablePtr value) noexcept;
         /** @brief Constructs a closure reference. */
@@ -121,9 +123,9 @@ namespace lunara::runtime
     /**
      * @brief A basic hash-backed Lua table.
      *
-     * This stage provides raw table access and a metatable slot for the
-     * to-be-closed protocol. General __index, __newindex and operator
-     * metamethod dispatch are reserved for a later runtime stage.
+     * Raw access is provided for implementation code that must bypass Lua
+     * semantics. Regular indexing, assignment, operators, and calls are routed
+     * through the runtime metamethod dispatcher in the VM.
      */
     struct Table final
     {
