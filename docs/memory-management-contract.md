@@ -159,3 +159,20 @@ The next runtime milestone is the complete type model, type-wide metatables and
 userdata. After that come numeric/conversion conformance, standard libraries,
 Lua coroutines, broad conformance/fuzzing, JIT/AsmJit, tooling, and finally
 host-level multithreading. See `roadmap.md` for the dependency order.
+
+## Stage 12 runtime type additions
+
+`Userdata` is a managed `GCObject`. Its per-instance metatable and each
+`userValues` entry are strong edges. Full userdata can also be held as a table
+key or value and therefore participates in ordinary mark tracing, weak-key and
+weak-value processing, finalization pins, and cycle reclamation.
+
+`LightUserdata` is only a non-owning `void*` value. It is not a `GCObject`, is
+never traced or freed by Lunara, and must remain valid under host ownership. It
+is hashable as a table key by pointer identity. The host remains responsible for
+not exposing a dangling pointer to scripts.
+
+`RuntimeTypeRegistry` stores type-wide metatable handles per interpreter.
+Those `shared_ptr` handles currently appear as external roots to the
+transitional use-count root detector. Tables and full userdata instead use
+per-instance metatables, which are traced from their respective managed objects.

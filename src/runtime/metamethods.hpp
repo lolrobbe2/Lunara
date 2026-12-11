@@ -8,13 +8,15 @@
 
 #include <runtime/language_features.hpp>
 #include <runtime/value.hpp>
+#include <runtime/type_registry.hpp>
 
 namespace lunara::runtime
 {
     /**
-     * @brief Dispatches Lua table metamethods for one language version.
+     * @brief Dispatches Lua metamethods using per-object and type-wide metatables.
      *
-     * The dispatcher implements table-owned metatables. It deliberately keeps
+     * The dispatcher resolves table/userdata metatables first and then falls
+     * back to the interpreter's type registry for primitive values. It keeps
      * invocation outside the runtime layer: the VM supplies an invoker that can
      * execute bytecode closures, native functions, and callable tables while
      * preserving the current source location and call stack.
@@ -33,7 +35,8 @@ namespace lunara::runtime
         /** @brief Constructs a dispatcher for the selected Lua language version. */
         explicit MetamethodDispatcher(
             LuaVersion version,
-            std::size_t maximumChainDepth = 200) noexcept;
+            std::size_t maximumChainDepth = 200,
+            const RuntimeTypeRegistry* typeRegistry = nullptr) noexcept;
 
         /**
          * @brief Performs regular indexing, including `__index` dispatch.
@@ -104,7 +107,7 @@ namespace lunara::runtime
         /**
          * @brief Tries the equality metamethod for two distinct table values.
          *
-         * Lua 5.0–5.5 require both table operands to expose the same `__eq`
+         * Lua 5.0–5.5 require both table or userdata operands to expose the same `__eq`
          * metamethod value. The handler result is converted using Lua truthiness.
          *
          * @return The comparison result, or std::nullopt when no handler applies.
@@ -149,10 +152,11 @@ namespace lunara::runtime
     private:
         LuaVersion version_;
         std::size_t maximumChainDepth_;
+        const RuntimeTypeRegistry* typeRegistry_;
 
-        [[nodiscard]] static Value metamethod(
+        [[nodiscard]] Value metamethod(
             const Value& object,
-            std::string_view event);
+            std::string_view event) const;
 
         [[nodiscard]] Value callFirst(
             const Value& handler,

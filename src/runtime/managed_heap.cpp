@@ -181,6 +181,10 @@ namespace lunara::runtime
             {
                 return *native;
             }
+            if (const UserdataPtr* userdata = std::get_if<UserdataPtr>(&value.storage()))
+            {
+                return *userdata;
+            }
             return {};
         }
 
@@ -241,6 +245,25 @@ namespace lunara::runtime
         {
             ++stats.finalizerErrors;
             stats.finalizerWarnings.push_back(std::move(warning));
+        }
+
+        struct FinalizerEntry final
+        {
+            std::shared_ptr<GCObject> object;
+            FinalizableObject* finalizable = nullptr;
+        };
+
+        [[nodiscard]] Value finalizerTargetValue(const std::shared_ptr<GCObject>& object)
+        {
+            if (const std::shared_ptr<Table> table = std::dynamic_pointer_cast<Table>(object))
+            {
+                return Value(table);
+            }
+            if (const std::shared_ptr<Userdata> userdata = std::dynamic_pointer_cast<Userdata>(object))
+            {
+                return Value(userdata);
+            }
+            return Value::nil();
         }
     }
 
@@ -308,42 +331,41 @@ namespace lunara::runtime
         }
         stats.objectsBefore = liveObjects.size();
 
-        std::vector<std::shared_ptr<Table>> finalizers;
+        std::vector<FinalizerEntry> finalizers;
         for (const std::shared_ptr<GCObject>& object : liveObjects)
         {
-            const std::shared_ptr<Table> table = std::dynamic_pointer_cast<Table>(object);
-            if (table && table->isFinalizerRegistered() && !table->isFinalized())
+            FinalizableObject* finalizable = dynamic_cast<FinalizableObject*>(object.get());
+            if (finalizable != nullptr && finalizable->isFinalizerRegistered()
+                && !finalizable->isFinalized())
             {
-                finalizers.push_back(table);
+                finalizers.push_back({ object, finalizable });
             }
         }
         std::sort(finalizers.begin(), finalizers.end(),
-            [](const std::shared_ptr<Table>& left, const std::shared_ptr<Table>& right)
+            [](const FinalizerEntry& left, const FinalizerEntry& right)
             {
-                return left->finalizerOrder() > right->finalizerOrder();
+                return left.finalizable->finalizerOrder() > right.finalizable->finalizerOrder();
             });
 
-        for (const std::shared_ptr<Table>& table : finalizers)
+        for (const FinalizerEntry& entry : finalizers)
         {
-            const Value handler = table->metatable
-                ? table->metatable->rawGet(Value("__gc"))
-                : Value::nil();
+            const Value handler = entry.finalizable->finalizerHandler();
             if (handler.isNil())
             {
-                table->markFinalized();
+                entry.finalizable->markFinalized();
                 continue;
             }
             if (!finalizerInvoker)
             {
                 addFinalizerWarning(stats,
-                    "A finalizable table was found during shutdown, but no VM finalizer invoker was supplied.");
+                    "A finalizable object was found during shutdown, but no VM finalizer invoker was supplied.");
                 continue;
             }
 
-            table->markFinalized();
+            entry.finalizable->markFinalized();
             try
             {
-                finalizerInvoker(handler, Value(table));
+                finalizerInvoker(handler, finalizerTargetValue(entry.object));
                 ++stats.finalizersRun;
             }
             catch (const std::exception& exception)
@@ -520,31 +542,31 @@ namespace lunara::runtime
 
         // Objects registered for finalization are temporarily resurrected when
         // otherwise unreachable. Their strong graph must survive the callback.
-        std::vector<std::shared_ptr<Table>> finalizers;
+        std::vector<FinalizerEntry> finalizers;
         for (const std::shared_ptr<GCObject>& object : liveObjects)
         {
-            const std::shared_ptr<Table> table = std::dynamic_pointer_cast<Table>(object);
-            if (table && table->isFinalizerRegistered()
-                && !table->isFinalized() && !reachable.contains(table.get()))
+            FinalizableObject* finalizable = dynamic_cast<FinalizableObject*>(object.get());
+            if (finalizable != nullptr && finalizable->isFinalizerRegistered()
+                && !finalizable->isFinalized() && !reachable.contains(object.get()))
             {
-                finalizers.push_back(table);
+                finalizers.push_back({ object, finalizable });
             }
         }
 
         std::sort(finalizers.begin(), finalizers.end(),
-            [](const std::shared_ptr<Table>& left, const std::shared_ptr<Table>& right)
+            [](const FinalizerEntry& left, const FinalizerEntry& right)
             {
-                return left->finalizerOrder() > right->finalizerOrder();
+                return left.finalizable->finalizerOrder() > right.finalizable->finalizerOrder();
             });
 
         std::unordered_set<const GCObject*> finalizingObjects;
         finalizingObjects.reserve(finalizers.size());
-        for (const std::shared_ptr<Table>& table : finalizers)
+        for (const FinalizerEntry& entry : finalizers)
         {
-            finalizingObjects.insert(table.get());
-            if (reachable.insert(table.get()).second)
+            finalizingObjects.insert(entry.object.get());
+            if (reachable.insert(entry.object.get()).second)
             {
-                worklist.push_back(table.get());
+                worklist.push_back(entry.object.get());
             }
         }
 
@@ -571,32 +593,29 @@ namespace lunara::runtime
 
         // Lua finalizers run in reverse registration order after the regular
         // reachability pass. Errors are warnings and do not abort collection.
-        for (const std::shared_ptr<Table>& table : finalizers)
+        for (const FinalizerEntry& entry : finalizers)
         {
-            const Value handler = table->metatable
-                ? table->metatable->rawGet(Value("__gc"))
-                : Value::nil();
+            const Value handler = entry.finalizable->finalizerHandler();
 
             if (handler.isNil())
             {
-                table->markFinalized();
+                entry.finalizable->markFinalized();
                 continue;
             }
 
             if (!finalizerInvoker)
             {
                 addFinalizerWarning(stats,
-                    "A finalizable table was found, but no VM finalizer invoker was supplied.");
+                    "A finalizable object was found, but no VM finalizer invoker was supplied.");
                 continue;
             }
 
-            // Mark before invocation. If the callback assigns a finalizable
-            // metatable again, setMetatable() can register a new generation and
-            // clear this finalized state for a later collection cycle.
-            table->markFinalized();
+            // Mark before invocation. Reinstalling a finalizable metatable can
+            // register another finalization generation for a later collection.
+            entry.finalizable->markFinalized();
             try
             {
-                finalizerInvoker(handler, Value(table));
+                finalizerInvoker(handler, finalizerTargetValue(entry.object));
                 ++stats.finalizersRun;
             }
             catch (const std::exception& exception)
@@ -631,8 +650,9 @@ namespace lunara::runtime
             std::remove_if(state_->finalizerPins.begin(), state_->finalizerPins.end(),
                 [&reachable](const std::shared_ptr<GCObject>& object)
                 {
-                    const Table* table = dynamic_cast<const Table*>(object.get());
-                    return table != nullptr && table->isFinalized()
+                    const FinalizableObject* finalizable =
+                        dynamic_cast<const FinalizableObject*>(object.get());
+                    return finalizable != nullptr && finalizable->isFinalized()
                         && !reachable.contains(object.get());
                 }),
             state_->finalizerPins.end());

@@ -13,10 +13,13 @@ contract.
   the actual repository source as the authority for what is present.
 - Stage 10: managed heap and explicit tracing cycle collection.
 - Stage 11: weak tables, versioned ephemeron processing, table finalizers,
-  resurrection, finalizer warnings and interpreter shutdown. The Stage 11
-  package is `lunara-runtime-stage11.zip`. It builds in the generation
-  environment, but integration into the user's actual Premake/Visual Studio
-  workspace still needs verification.
+  resurrection, finalizer warnings and interpreter shutdown.
+- Stage 12: runtime type categories, per-interpreter type-wide metatables,
+  full userdata/light userdata, userdata finalizers, and userdata GC tracing.
+  The Stage 12 package is `lunara-runtime-stage12.zip`. GCC and Clang strict
+  C++20 builds passed the combined regression suite; runtime tests passed ASan
+  and UBSan. The user's actual Premake/Visual Studio/MSVC workspace still needs
+  verification.
 
 ## Planned sequence
 
@@ -30,23 +33,29 @@ contract.
 - Added interpreter shutdown finalization and collection/reentrancy guards.
 - Added deterministic tests for weak references, ephemerons, finalizers,
   resurrection, errors and shutdown.
-- Remaining limits: no userdata finalizers (userdata is not implemented), no
-  strings as collectable objects, conservative `shared_ptr::use_count()` roots,
-  and no automatic/incremental/generational or concurrent collection.
+- At the end of Stage 11, userdata finalizers awaited the Stage 12 userdata
+  implementation. Strings are still not individually collectable; roots still
+  use conservative `shared_ptr::use_count()` inference; and automatic,
+  incremental, generational and concurrent collection remain unimplemented.
 
-### Stage 12 — Complete runtime type model and type-wide metatables — next
+### Stage 12 — Complete runtime type model and type-wide metatables — completed
 
-- Add the type registry for strings, numbers, booleans, functions and other
-  runtime categories where the selected Lua version supports the behavior.
-- Add userdata/light-userdata representation where needed by the supported
-  language/API surface.
-- Define object identity, type conversion and lifetime behavior before exposing
-  new host APIs.
-- Revisit native callback ownership so its captured references can be rooted
-  explicitly instead of relying on conservative `shared_ptr::use_count()`
-  inference.
+- Added `ValueType` categories for nil, boolean, number, string, table,
+  function, full userdata, light userdata, and a reserved thread category.
+- Full and light userdata both report the Lua-visible type name `userdata`,
+  while retaining different internal ownership and metatable behavior.
+- Added `RuntimeTypeRegistry`, owned by each interpreter state. Primitive types
+  and light userdata use type-wide metatables; tables and full userdata use
+  per-object metatables.
+- Added managed full userdata with opaque byte storage, descriptive host type
+  tags, user-value GC edges, optional once-only host destruction, and `__gc`
+  finalizers available from Lua 5.0.
+- Integrated userdata identity keys, weak-table processing, finalization,
+  metamethod dispatch, callable resolution and `__close` lookup.
+- Kept the shared_ptr root-inference bridge and single-threaded safepoint model;
+  explicit host roots/handles and removal of that bridge remain future work.
 
-### Stage 13 — Numeric and conversion conformance
+### Stage 13 — Numeric and conversion conformance — next
 
 - Implement version-specific integer/float representation and conversion.
 - Verify overflow, wraparound, integer division, modulo, shifts, bitwise

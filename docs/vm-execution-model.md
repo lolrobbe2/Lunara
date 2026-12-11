@@ -153,3 +153,16 @@ carry a source location and a call-stack snapshot.
 7. Stage 18 AOT, debugger, bundler and CLI completion.
 8. Stage 19 host-level multithreading, designed after runtime ownership and
    state isolation are stable.
+
+## Stage 12 runtime type registry and userdata
+
+Each `BytecodeInterpreter` owns a `RuntimeTypeRegistry`. The interpreter passes
+it to `MetamethodDispatcher`, and uses it when resolving `__call` and `__close`.
+Host code can install a primitive/light-userdata metatable with
+`setTypeMetatable()` and allocate full userdata through `createUserdata()`.
+
+Full userdata is managed by the interpreter's `ManagedHeap`, has an individual
+metatable, participates in tracing and weak-table processing, and can register
+`__gc` from Lua 5.0 onward. Light userdata is a non-owning host pointer and
+shares the type-wide light-userdata metatable. The `Thread` value category is
+reserved; resumable coroutine objects remain a later milestone.

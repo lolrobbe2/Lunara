@@ -23,10 +23,34 @@ namespace lunara::runtime
     struct Table;
     struct Closure;
     struct NativeFunction;
+    struct Userdata;
 
     using TablePtr = std::shared_ptr<Table>;
     using ClosurePtr = std::shared_ptr<Closure>;
     using NativeFunctionPtr = std::shared_ptr<NativeFunction>;
+    using UserdataPtr = std::shared_ptr<Userdata>;
+
+    /** @brief Non-owning host pointer represented as Lua light userdata. */
+    struct LightUserdata final
+    {
+        void* pointer = nullptr;
+        friend bool operator==(const LightUserdata&, const LightUserdata&) = default;
+    };
+
+    /** @brief Lua-visible runtime type categories used by type-wide metatables. */
+    enum class ValueType : std::uint8_t
+    {
+        Nil,
+        Boolean,
+        Number,
+        String,
+        Table,
+        Function,
+        Userdata,
+        LightUserdata,
+        Thread,
+        Count
+    };
 
 
     /**
@@ -36,14 +60,16 @@ namespace lunara::runtime
      * runtime slice. Lua 5.3 and later can retain signed 64-bit integer values
      * separately from floating-point values.
      *
-     * Tables, closures and native functions are reference types. Copying one of
-     * those values copies its shared handle, not the referenced object.
+     * Tables, closures, native functions and full userdata are managed reference
+     * types. Copying one of those values copies its shared handle, not the
+     * referenced object. Light userdata is a non-owning host pointer value.
      */
     class Value final
     {
     public:
         using Storage = std::variant<NilValue, bool, std::int64_t, double,
-            std::string, TablePtr, ClosurePtr, NativeFunctionPtr>;
+            std::string, TablePtr, ClosurePtr, NativeFunctionPtr, UserdataPtr,
+            LightUserdata>;
 
         /** @brief Constructs the nil value. */
         Value() noexcept = default;
@@ -63,6 +89,10 @@ namespace lunara::runtime
         Value(ClosurePtr value) noexcept;
         /** @brief Constructs a native-function reference. */
         Value(NativeFunctionPtr value) noexcept;
+        /** @brief Constructs a full-userdata reference. */
+        Value(UserdataPtr value) noexcept;
+        /** @brief Constructs a non-owning light-userdata value. */
+        Value(LightUserdata value) noexcept;
 
         /** @brief Creates a nil value. */
         [[nodiscard]] static Value nil() noexcept;
@@ -89,6 +119,12 @@ namespace lunara::runtime
         [[nodiscard]] bool isClosure() const noexcept;
         /** @brief Checks whether the value is a native function. */
         [[nodiscard]] bool isNativeFunction() const noexcept;
+        /** @brief Checks whether the value is full userdata. */
+        [[nodiscard]] bool isUserdata() const noexcept;
+        /** @brief Checks whether the value is light userdata. */
+        [[nodiscard]] bool isLightUserdata() const noexcept;
+        /** @brief Returns the Lua-visible type category. */
+        [[nodiscard]] ValueType type() const noexcept;
 
         /** @brief Returns a pointer to the stored table, or null. */
         [[nodiscard]] TablePtr asTable() const noexcept;
@@ -96,6 +132,10 @@ namespace lunara::runtime
         [[nodiscard]] ClosurePtr asClosure() const noexcept;
         /** @brief Returns a pointer to the stored native function, or null. */
         [[nodiscard]] NativeFunctionPtr asNativeFunction() const noexcept;
+        /** @brief Returns a pointer to the stored full userdata, or null. */
+        [[nodiscard]] UserdataPtr asUserdata() const noexcept;
+        /** @brief Returns the stored light-userdata pointer, or nullopt for another type. */
+        [[nodiscard]] std::optional<LightUserdata> asLightUserdata() const noexcept;
 
     private:
         Storage storage_ = NilValue{};
@@ -105,7 +145,7 @@ namespace lunara::runtime
     struct TableKey final
     {
         using Storage = std::variant<bool, std::int64_t, double, std::string,
-            TablePtr, ClosurePtr, NativeFunctionPtr>;
+            TablePtr, ClosurePtr, NativeFunctionPtr, UserdataPtr, LightUserdata>;
         Storage storage;
 
         /**
@@ -138,13 +178,30 @@ namespace lunara::runtime
     };
 
     /**
+     * @brief Common interface for managed objects that participate in __gc.
+     *
+     * The heap uses this interface to finalize tables and full userdata using
+     * the same ordering and resurrection rules without depending on VM types.
+     */
+    class FinalizableObject
+    {
+    public:
+        virtual ~FinalizableObject() = default;
+        [[nodiscard]] virtual bool isFinalizerRegistered() const noexcept = 0;
+        [[nodiscard]] virtual bool isFinalized() const noexcept = 0;
+        [[nodiscard]] virtual std::uint64_t finalizerOrder() const noexcept = 0;
+        virtual void markFinalized() noexcept = 0;
+        [[nodiscard]] virtual Value finalizerHandler() const = 0;
+    };
+
+    /**
      * @brief A basic hash-backed Lua table.
      *
      * Raw access is provided for implementation code that must bypass Lua
      * semantics. Regular indexing, assignment, operators, and calls are routed
      * through the runtime metamethod dispatcher in the VM.
      */
-    struct Table final : GCObject
+    struct Table final : GCObject, FinalizableObject
     {
         std::unordered_map<TableKey, Value, TableKeyHash> entries;
         TablePtr metatable;
@@ -180,13 +237,15 @@ namespace lunara::runtime
         void clearReferences() noexcept override;
 
         /** @brief Returns whether this table was registered for finalization. */
-        [[nodiscard]] bool isFinalizerRegistered() const noexcept;
+        [[nodiscard]] bool isFinalizerRegistered() const noexcept override;
         /** @brief Returns whether its registered finalizer has already run. */
-        [[nodiscard]] bool isFinalized() const noexcept;
+        [[nodiscard]] bool isFinalized() const noexcept override;
         /** @brief Gets the monotonic registration order used for reverse finalization. */
-        [[nodiscard]] std::uint64_t finalizerOrder() const noexcept;
+        [[nodiscard]] std::uint64_t finalizerOrder() const noexcept override;
         /** @brief Marks the registered finalizer as having run, even if it failed. */
-        void markFinalized() noexcept;
+        void markFinalized() noexcept override;
+        /** @brief Gets the current __gc value from the table's metatable. */
+        [[nodiscard]] Value finalizerHandler() const override;
         /** @brief Returns whether weak-key values use ephemeron semantics. */
         [[nodiscard]] bool usesEphemeronSemantics() const;
 
@@ -195,6 +254,73 @@ namespace lunara::runtime
         std::uint64_t finalizerOrder_ = 0;
         bool finalizerRegistered_ = false;
         bool finalized_ = false;
+    };
+
+    /** @brief Releases the aligned storage backing one full userdata allocation. */
+    struct UserdataStorageDeleter final
+    {
+        void operator()(std::byte* pointer) const noexcept;
+    };
+
+    /**
+     * @brief Opaque, GC-managed full userdata allocated by the runtime.
+     *
+     * The byte buffer is owned by Lunara. Hosts may attach a destructor callback
+     * for resources represented by that buffer. The callback must not throw.
+     * Userdata has per-object metatables and supports __gc in every Lua version
+     * represented by this runtime model.
+     */
+    struct Userdata final : GCObject, FinalizableObject
+    {
+        using Destructor = std::function<void(void*)>;
+
+        explicit Userdata(std::size_t size = 0, std::string typeName = {});
+        ~Userdata() noexcept override;
+
+        /** @brief Returns the userdata's owned storage. */
+        [[nodiscard]] void* data() noexcept;
+        /** @brief Returns the userdata's owned storage. */
+        [[nodiscard]] const void* data() const noexcept;
+        /** @brief Returns the allocated storage size in bytes. */
+        [[nodiscard]] std::size_t size() const noexcept;
+        /** @brief Returns the host-facing descriptive type name. */
+        [[nodiscard]] const std::string& typeName() const noexcept;
+        /** @brief Installs a host-resource destructor called once when storage is reclaimed. */
+        void setDestructor(Destructor destructor);
+        /**
+         * @brief Assigns the userdata metatable and registers a present __gc field.
+         *
+         * Full-userdata finalizers are supported from Lua 5.0 onward. The version
+         * parameter keeps the host API aligned with Table::setMetatable and is
+         * reserved for later version-specific userdata lifecycle rules.
+         */
+        void setMetatable(TablePtr value, LuaVersion version);
+
+        /** @brief Traces the metatable and userdata user-value references. */
+        void trace(GCVisitor visitor, void* context) const override;
+        /** @brief Includes all physical references for transitional root accounting. */
+        void traceAll(GCVisitor visitor, void* context) const override;
+        /** @brief Releases references and invokes the host-resource destructor once. */
+        void clearReferences() noexcept override;
+
+        [[nodiscard]] bool isFinalizerRegistered() const noexcept override;
+        [[nodiscard]] bool isFinalized() const noexcept override;
+        [[nodiscard]] std::uint64_t finalizerOrder() const noexcept override;
+        void markFinalized() noexcept override;
+        [[nodiscard]] Value finalizerHandler() const override;
+
+        TablePtr metatable;
+        std::vector<Value> userValues;
+
+    private:
+        std::unique_ptr<std::byte[], UserdataStorageDeleter> storage_;
+        std::size_t storageSize_ = 0;
+        std::string typeName_;
+        Destructor destructor_;
+        std::uint64_t finalizerOrder_ = 0;
+        bool finalizerRegistered_ = false;
+        bool finalized_ = false;
+        bool resourceDestroyed_ = false;
     };
 
     using NativeCallback = std::function<std::vector<Value>(std::span<const Value>)>;
@@ -227,4 +353,7 @@ namespace lunara::runtime
 
     /** @brief Reports any managed object referenced by a runtime value. */
     void traceValueReferences(const Value& value, GCVisitor visitor, void* context);
+
+    /** @brief Returns the canonical Lua type name for a runtime type. */
+    [[nodiscard]] const char* valueTypeName(ValueType type) noexcept;
 }

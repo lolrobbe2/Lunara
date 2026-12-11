@@ -128,3 +128,22 @@ length, and closing rules:
 - [Lua 5.3 Reference Manual](https://www.lua.org/manual/5.3/manual.html)
 - [Lua 5.4 Reference Manual](https://www.lua.org/manual/5.4/manual.html)
 - [Lua 5.5 Reference Manual](https://www.lua.org/manual/5.5/manual.html)
+
+## Stage 12 extension: type-wide metatables
+
+`MetamethodDispatcher` optionally receives a `RuntimeTypeRegistry`. When
+present, metamethod lookup resolves table and full-userdata per-instance
+metatables, then resolves primitive and light-userdata type-wide metatables
+from the interpreter's registry. Table and full-userdata values do not fall
+back to a type-wide metatable.
+
+The registry is per interpreter state, not process-global. It supports type-wide
+metatables for nil, boolean, number, string, function, light userdata, and the
+reserved thread category. Integers and floats share the `number` category;
+closures and native callbacks share `function`. Full and light userdata both
+report the visible type name `userdata`, but only light userdata uses the
+shared type-wide userdata metatable.
+
+The VM remains responsible for invoking handlers. The runtime dispatcher
+continues to return a handler request through the supplied VM invoker, keeping
+the runtime library independent from compiler and VM execution details.

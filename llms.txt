@@ -686,8 +686,9 @@ Important constraints:
   optimizing or making collection automatic.
 At the end of Stage 10, weak tables, ephemerons, `__gc`, finalizers,
 resurrection, userdata, type-wide metatables and thread objects were not yet
-included. Stage 11 adds table weak references/ephemerons and table finalizers;
-userdata and type-wide metatables remain for Stage 12.
+included. Stage 11 added table weak references/ephemerons and table finalizers.
+Stage 12 subsequently added full userdata, light userdata and type-wide
+metatables; see the Stage 12 section below for the current interfaces and limits.
 
 Validation: GCC 14.2 and Clang 17 strict C++20 builds (`-Wall -Wextra
 -Wpedantic -Werror`) passed 48/48 combined Stage 8/9/10 tests. Clang
@@ -732,7 +733,7 @@ Important behavior and boundaries:
   weak keys to them are removed in a later cycle.
 - Table finalizers register when `Table::setMetatable(mt, version)` installs a
   metatable that already has non-nil `__gc`; table finalizers are only enabled
-  from Lua 5.2. Lua 5.0/5.1 userdata finalizers await userdata support.
+  from Lua 5.2. Stage 12 adds full-userdata finalizers from Lua 5.0 onward.
 - Finalizers execute using the normal VM call path, including callable-table
   `__call`; non-nil but non-callable `__gc` values become warnings. Finalizers
   are reverse registration order, can resurrect objects, and can be registered
@@ -745,7 +746,7 @@ Important behavior and boundaries:
 - Collection remains explicit, stop-the-world and single-threaded. The
   `shared_ptr::use_count()` root-discovery bridge and conservative native
   callback roots remain transitional limitations. Strings are not individually
-  collectable yet, and neither userdata nor type-wide metatables exist yet.
+  collectable yet. Stage 12 adds userdata and type-wide metatables.
 
 Public host code should use `Table::setMetatable(metatable, selectedVersion)`;
 direct assignment to the legacy public `Table::metatable` field bypasses
@@ -758,33 +759,115 @@ also passed 71/71. These tests use a local Catch2-compatible shim, not the user'
 actual Catch2 v3 installation. The user's Windows/MSVC/Premake workspace has
 not been verified.
 
+## Stage 12 — Runtime type model and type-wide metatables — completed
+
+Stage 12 is packaged as `lunara-runtime-stage12.zip`. It builds on Stage 11 and
+preserves the source convention: headers stay beside implementation files under
+`src/`; there is no physical `include/` directory.
+
+New or updated files:
+
+- `src/runtime/value.hpp/.cpp`: adds `ValueType`, `UserdataPtr`, `LightUserdata`,
+  full userdata storage, identity table keys, userdata GC tracing, host resource
+  destruction and generic finalizable-object support.
+- `src/runtime/type_registry.hpp/.cpp`: adds a per-interpreter
+  `RuntimeTypeRegistry` for type-wide metatables.
+- `src/runtime/managed_heap.cpp`: finalization is generalized from tables to
+  finalizable managed objects, so full userdata participates in regular GC and
+  shutdown finalization.
+- `src/runtime/metamethods.hpp/.cpp`: the dispatcher can resolve type-wide
+  metatables and invokes userdata equality handlers as well as table handlers.
+- `src/vm/interpreter.hpp/.cpp`: owns the type registry, exposes
+  `createUserdata()`, `setTypeMetatable()`, `typeMetatable()` and
+  `metatableFor()`, and uses the registry for `__call`, `__close`, and ordinary
+  metamethod dispatch.
+- `tests/runtime/type_registry_tests.cpp`, `userdata_tests.cpp`,
+  `userdata_finalizer_tests.cpp`, `type_metatable_dispatch_tests.cpp`, and
+  `tests/vm/userdata_integration_tests.cpp`.
+- `docs/runtime-type-model-contract.md` and the updated `docs/roadmap.md`.
+
+Runtime type semantics:
+
+- `ValueType` distinguishes nil, boolean, number, string, table, function,
+  full userdata, light userdata and a reserved thread category. Integers and
+  floats both report the Lua type category `number`; bytecode/native functions
+  both report `function`. Full and light userdata report `userdata` through
+  `valueTypeName()` but have distinct internal categories.
+- `RuntimeTypeRegistry` is per interpreter state, never process-global. It
+  stores type-wide metatables for nil, boolean, number, string, function, light
+  userdata and the reserved thread category.
+- Tables and full userdata use per-object metatables. The registry rejects
+  type-wide `Table` and full `Userdata` assignments; light userdata uses its
+  shared type-wide metatable, as in Lua.
+- Full userdata is allocated with `BytecodeInterpreter::createUserdata(size,
+  typeName)`. It owns an opaque zero-initialized byte buffer aligned to
+  `alignof(std::max_align_t)`, exposes a host-side descriptive type name, can
+  attach a once-only resource destructor, and has traced `userValues` reference
+  slots. Over-aligned host resources need separate storage. Host destruction
+  callbacks must not throw; exceptions are suppressed during `noexcept` GC
+  sweeping.
+- Userdata finalizers register via `Userdata::setMetatable()` when the assigned
+  metatable already has non-nil `__gc`. Full-userdata finalizers are supported
+  from Lua 5.0 onward. Table `__gc` remains unavailable before Lua 5.2.
+- Light userdata stores a non-owning `void*`; Lunara never owns, traces or frees
+  the host pointee. The host must keep it valid. Light userdata is a valid table
+  key using pointer identity.
+- Userdata participates in GC reference tracing, finalization, weak table keys
+  and values, type-aware metamethod lookup and `__close` resolution.
+- The interpreter remains single-threaded and collection remains an explicit
+  VM safepoint operation. The `shared_ptr::use_count()` root-inference bridge
+  remains transitional; explicit root handles are still future work.
+- The reserved `Thread` type category does not mean coroutine values exist;
+  Lua coroutines remain Stage 15.
+
+Validation actually performed in this generation environment:
+
+- GCC 14.2 strict C++20 build (`-Wall -Wextra -Wpedantic -Werror`): the combined
+  Stage 8–12 test executable passed 159/159.
+- Clang 17 strict C++20 build: the combined Stage 8–12 test executable passed
+  159/159.
+- GCC AddressSanitizer + UndefinedBehaviorSanitizer: the runtime-focused Stage
+  8–12 test set passed 53/53, including userdata finalization, weak userdata
+  values and userdata user-value tracing. The full VM suite was not rebuilt
+  under sanitizers.
+- Tests use Catch2 v3 include syntax but were run here with a local
+  Catch2-compatible shim, not the user's installed Catch2. The user's actual
+  Premake/Visual Studio/MSVC workspace has not been verified.
+
 ## Current next development direction
 
-Proceed with **Stage 12 — Complete runtime type model and type-wide metatables**.
-Build on Stage 11 without reimplementing its weak-table and finalizer lifecycle.
-The next milestone should add type-wide metatables, userdata/light-userdata,
-centralized metatable assignment, and clearer native-handle/root ownership.
-Replace transitional root-inference mechanisms only with an explicit design and
-regression tests; do not jump directly to concurrent collection.
+Proceed with **Stage 13 — Numeric and conversion conformance**. Do not start the
+standard libraries until versioned number representation, parsing, conversion,
+overflow and comparison semantics have a stable contract. This is especially
+important because Lua 5.0–5.2 use one floating-point number type, whereas Lua
+5.3+ expose integer and float subtypes with version-specific arithmetic rules.
 
-The full future sequence is recorded in `docs/roadmap.md`: Stage 12 runtime
-type model; Stage 13 numeric/conversion conformance; Stage 14 standard
-libraries; Stage 15 Lua coroutines; Stage 16 conformance/fuzzing/CI; Stage 17
-JIT/AsmJit; Stage 18 AOT/debugger/bundler/CLI; and finally Stage 19 host-level
-multithreading. Keep this dependency order unless actual implementation
-findings justify revising it.
+Stage 13 should cover:
 
-**JIT/AsmJit remains explicitly deferred.** The AsmJit submodule is present, but
-no JIT integration belongs in current GC or runtime-conformance work. Preserve
-the bytecode IR as the interpreter's execution contract and future JIT input.
+1. Exact numeric representation and version-dependent integer availability.
+2. Integer overflow/wraparound and conversion boundaries.
+3. Floor division, modulo, shifts, bitwise operations and mixed comparisons.
+4. String-to-number conversion and parser/runtime numeral agreement.
+5. Boundary/property tests for 32/64-bit limits, NaN, infinities, signed zero,
+   and integer/float comparisons near precision limits.
 
-**Host-level multithreading remains explicitly deferred.** The current VM and
-collector are single-threaded. Lua coroutines are a distinct runtime feature;
-do not conflate them with OS threads. Design state isolation, heap ownership,
-GC coordination and native callback rules before adding locks, atomics or
-parallel execution.
+Future sequence remains: Stage 14 versioned standard libraries; Stage 15 Lua
+coroutines; Stage 16 conformance/fuzzing/CI; Stage 17 JIT using the existing
+AsmJit submodule; Stage 18 AOT/debugger/bundler/CLI; Stage 19 host-level
+multithreading. Keep this dependency order and revise only when implementation
+findings justify it.
 
-Continue using incremental packages, Doxygen comments for public APIs, Catch2
-tests, and exact notes about which compiler/sanitizer/toolchain actually ran.
-Headers stay beside `.cpp` files under `src/`; use Premake `vpaths` only for
-Visual Studio virtual filters, not a physical `include/` directory.
+**JIT/AsmJit remains explicitly deferred to Stage 17.** Preserve the bytecode
+interpreter as the reference execution path and keep the bytecode IR independent
+from AsmJit.
+
+**Host-level multithreading remains explicitly deferred to Stage 19.** The
+current VM, managed heap and type registry are single-threaded. Lua coroutines
+are a separate Stage 15 feature; do not conflate them with OS threads. Define
+state isolation, heap ownership, GC coordination and native callback rules
+before adding locks, atomics or parallel execution.
+
+Continue incremental packages, Doxygen comments for public APIs, Catch2 tests,
+and exact notes about which compiler/sanitizer/toolchain actually ran. Headers
+stay beside `.cpp` files under `src/`; use Premake `vpaths` only for Visual
+Studio virtual filters, not a physical `include/` directory.

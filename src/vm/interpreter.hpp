@@ -10,6 +10,7 @@
 #include <compiler/bytecode.hpp>
 #include <runtime/managed_heap.hpp>
 #include <runtime/value.hpp>
+#include <runtime/type_registry.hpp>
 
 namespace lunara::vm
 {
@@ -98,6 +99,20 @@ namespace lunara::vm
         /** @brief Allocates a table registered with this interpreter's managed heap. */
         [[nodiscard]] runtime::TablePtr createTable();
 
+        /** @brief Allocates full userdata registered with this interpreter's managed heap. */
+        [[nodiscard]] runtime::UserdataPtr createUserdata(
+            std::size_t size = 0, std::string typeName = {});
+
+        /** @brief Installs a type-wide metatable in this interpreter state. */
+        [[nodiscard]] bool setTypeMetatable(
+            runtime::ValueType type, runtime::TablePtr metatable) noexcept;
+
+        /** @brief Gets the type-wide metatable for one Lua type. */
+        [[nodiscard]] runtime::TablePtr typeMetatable(runtime::ValueType type) const noexcept;
+
+        /** @brief Resolves the effective per-object or type-wide metatable. */
+        [[nodiscard]] runtime::TablePtr metatableFor(const runtime::Value& value) const noexcept;
+
         /** @brief Reads a global value from the persistent environment. */
         [[nodiscard]] runtime::Value getGlobal(const std::string& name) const;
 
@@ -122,6 +137,7 @@ namespace lunara::vm
         struct State;
         InterpreterOptions options_;
         runtime::ManagedHeap heap_;
+        runtime::RuntimeTypeRegistry typeRegistry_;
         runtime::TablePtr globals_;
         std::uint64_t remainingInstructions_ = 0;
         std::size_t currentCallDepth_ = 0;

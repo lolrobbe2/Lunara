@@ -8,22 +8,36 @@ namespace lunara::runtime
 {
     MetamethodDispatcher::MetamethodDispatcher(
         LuaVersion version,
-        std::size_t maximumChainDepth) noexcept
-        : version_(version), maximumChainDepth_(maximumChainDepth)
+        std::size_t maximumChainDepth,
+        const RuntimeTypeRegistry* typeRegistry) noexcept
+        : version_(version), maximumChainDepth_(maximumChainDepth),
+          typeRegistry_(typeRegistry)
     {
     }
 
     Value MetamethodDispatcher::metamethod(
         const Value& object,
-        std::string_view event)
+        std::string_view event) const
     {
-        const TablePtr table = object.asTable();
-        if (!table || !table->metatable)
+        TablePtr metatable;
+        if (typeRegistry_ != nullptr)
+        {
+            metatable = typeRegistry_->metatableFor(object);
+        }
+        else if (const TablePtr table = object.asTable())
+        {
+            metatable = table->metatable;
+        }
+        else if (const UserdataPtr userdata = object.asUserdata())
+        {
+            metatable = userdata->metatable;
+        }
+
+        if (!metatable)
         {
             return Value::nil();
         }
-
-        return table->metatable->rawGet(Value("__" + std::string(event)));
+        return metatable->rawGet(Value("__" + std::string(event)));
     }
 
     Value MetamethodDispatcher::callFirst(
@@ -192,7 +206,9 @@ namespace lunara::runtime
         // matching handlers on both operands.
         if (event == "eq" || !runtime::isAtLeast(version_, LuaVersion::Lua52))
         {
-            if (!left.isTable() || !right.isTable())
+            const bool leftComparable = left.isTable() || left.isUserdata();
+            const bool rightComparable = right.isTable() || right.isUserdata();
+            if (!leftComparable || !rightComparable)
             {
                 return Value::nil();
             }
@@ -214,7 +230,9 @@ namespace lunara::runtime
         const Value& right,
         const Invoker& invoke) const
     {
-        if (!left.isTable() || !right.isTable() || valueEquals(left, right))
+        const bool leftComparable = left.isTable() || left.isUserdata();
+        const bool rightComparable = right.isTable() || right.isUserdata();
+        if (!leftComparable || !rightComparable || valueEquals(left, right))
         {
             return std::nullopt;
         }
@@ -263,7 +281,11 @@ namespace lunara::runtime
         const Value& value,
         const Invoker& invoke) const
     {
-        if (value.isTable() && !runtime::isAtLeast(version_, LuaVersion::Lua52))
+        // Lua's string length is always the byte length; even a type-wide
+        // string metatable does not override the # operator. Table __len was
+        // added in Lua 5.2. Userdata and other non-string types may use __len.
+        if (value.isString()
+            || (value.isTable() && !runtime::isAtLeast(version_, LuaVersion::Lua52)))
         {
             return std::nullopt;
         }

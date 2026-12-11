@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -25,7 +27,8 @@ namespace lunara::runtime
                 {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<T, TablePtr>
-                        || std::is_same_v<T, NativeFunctionPtr>)
+                        || std::is_same_v<T, NativeFunctionPtr>
+                        || std::is_same_v<T, UserdataPtr>)
                     {
                         if (value)
                         {
@@ -87,6 +90,16 @@ namespace lunara::runtime
     {
     }
 
+    Value::Value(UserdataPtr value) noexcept
+        : storage_(std::move(value))
+    {
+    }
+
+    Value::Value(LightUserdata value) noexcept
+        : storage_(value)
+    {
+    }
+
     Value Value::nil() noexcept
     {
         return Value{};
@@ -111,6 +124,21 @@ namespace lunara::runtime
     bool Value::isTable() const noexcept { return std::holds_alternative<TablePtr>(storage_); }
     bool Value::isClosure() const noexcept { return std::holds_alternative<ClosurePtr>(storage_); }
     bool Value::isNativeFunction() const noexcept { return std::holds_alternative<NativeFunctionPtr>(storage_); }
+    bool Value::isUserdata() const noexcept { return std::holds_alternative<UserdataPtr>(storage_); }
+    bool Value::isLightUserdata() const noexcept { return std::holds_alternative<LightUserdata>(storage_); }
+
+    ValueType Value::type() const noexcept
+    {
+        if (isNil()) return ValueType::Nil;
+        if (isBoolean()) return ValueType::Boolean;
+        if (isNumber()) return ValueType::Number;
+        if (isString()) return ValueType::String;
+        if (isTable()) return ValueType::Table;
+        if (isClosure() || isNativeFunction()) return ValueType::Function;
+        if (isUserdata()) return ValueType::Userdata;
+        if (isLightUserdata()) return ValueType::LightUserdata;
+        return ValueType::Nil;
+    }
 
     TablePtr Value::asTable() const noexcept
     {
@@ -128,6 +156,18 @@ namespace lunara::runtime
     {
         const NativeFunctionPtr* value = std::get_if<NativeFunctionPtr>(&storage_);
         return value == nullptr ? nullptr : *value;
+    }
+
+    UserdataPtr Value::asUserdata() const noexcept
+    {
+        const UserdataPtr* value = std::get_if<UserdataPtr>(&storage_);
+        return value == nullptr ? nullptr : *value;
+    }
+
+    std::optional<LightUserdata> Value::asLightUserdata() const noexcept
+    {
+        const LightUserdata* value = std::get_if<LightUserdata>(&storage_);
+        return value == nullptr ? std::nullopt : std::optional<LightUserdata>(*value);
     }
 
     std::optional<TableKey> TableKey::fromValue(const Value& value)
@@ -174,6 +214,14 @@ namespace lunara::runtime
         {
             return TableKey{ *native };
         }
+        if (const UserdataPtr* userdata = std::get_if<UserdataPtr>(&value.storage()))
+        {
+            return TableKey{ *userdata };
+        }
+        if (const LightUserdata* light = std::get_if<LightUserdata>(&value.storage()))
+        {
+            return TableKey{ *light };
+        }
         return std::nullopt;
     }
 
@@ -184,7 +232,14 @@ namespace lunara::runtime
             [](const auto& value) -> std::size_t
             {
                 using T = std::decay_t<decltype(value)>;
-                return std::hash<T>{}(value);
+                if constexpr (std::is_same_v<T, LightUserdata>)
+                {
+                    return std::hash<void*>{}(value.pointer);
+                }
+                else
+                {
+                    return std::hash<T>{}(value);
+                }
             },
             key.storage);
         return valueHash ^ (type + 0x9e3779b9U + (valueHash << 6U) + (valueHash >> 2U));
@@ -261,6 +316,11 @@ namespace lunara::runtime
             finalizerOrder_ = nextFinalizerOrder.fetch_add(1, std::memory_order_relaxed);
             pinForFinalization();
         }
+    }
+
+    Value Table::finalizerHandler() const
+    {
+        return metatable ? metatable->rawGet(Value("__gc")) : Value::nil();
     }
 
     WeakTableMode Table::weakMode() const
@@ -380,6 +440,145 @@ namespace lunara::runtime
         metatable.reset();
     }
 
+    void UserdataStorageDeleter::operator()(std::byte* pointer) const noexcept
+    {
+        if (pointer != nullptr)
+        {
+            ::operator delete(pointer, std::align_val_t{ alignof(std::max_align_t) });
+        }
+    }
+
+    Userdata::Userdata(std::size_t size, std::string typeName)
+        : storageSize_(size), typeName_(std::move(typeName))
+    {
+        if (size != 0)
+        {
+            storage_.reset(static_cast<std::byte*>(::operator new(
+                size, std::align_val_t{ alignof(std::max_align_t) })));
+            std::memset(storage_.get(), 0, size);
+        }
+    }
+
+    Userdata::~Userdata() noexcept
+    {
+        clearReferences();
+    }
+
+    void* Userdata::data() noexcept
+    {
+        return storage_.get();
+    }
+
+    const void* Userdata::data() const noexcept
+    {
+        return storage_.get();
+    }
+
+    std::size_t Userdata::size() const noexcept
+    {
+        return storageSize_;
+    }
+
+    const std::string& Userdata::typeName() const noexcept
+    {
+        return typeName_;
+    }
+
+    void Userdata::setDestructor(Destructor destructor)
+    {
+        if (resourceDestroyed_)
+        {
+            throw std::logic_error("Cannot set a destructor after userdata storage was reclaimed.");
+        }
+        destructor_ = std::move(destructor);
+    }
+
+    void Userdata::setMetatable(TablePtr value, LuaVersion version)
+    {
+        metatable = std::move(value);
+        if (metatable && !metatable->rawGet(Value("__gc")).isNil()
+            && (!finalizerRegistered_ || finalized_))
+        {
+            finalizerRegistered_ = true;
+            finalized_ = false;
+            finalizerOrder_ = nextFinalizerOrder.fetch_add(1, std::memory_order_relaxed);
+            pinForFinalization();
+        }
+        (void)version;
+    }
+
+    void Userdata::trace(GCVisitor visitor, void* context) const
+    {
+        if (visitor == nullptr)
+        {
+            return;
+        }
+        if (metatable)
+        {
+            visitor(metatable.get(), context);
+        }
+        for (const Value& value : userValues)
+        {
+            traceValueReferences(value, visitor, context);
+        }
+    }
+
+    void Userdata::traceAll(GCVisitor visitor, void* context) const
+    {
+        trace(visitor, context);
+    }
+
+    void Userdata::clearReferences() noexcept
+    {
+        if (!resourceDestroyed_)
+        {
+            resourceDestroyed_ = true;
+            if (destructor_ && data() != nullptr)
+            {
+                try
+                {
+                    destructor_(data());
+                }
+                catch (...)
+                {
+                    // Host destructors are required not to throw; the runtime
+                    // suppresses violations because GC sweeping is noexcept.
+                }
+            }
+        }
+        destructor_ = {};
+        userValues.clear();
+        metatable.reset();
+        storage_.reset();
+        storageSize_ = 0;
+        typeName_.clear();
+    }
+
+    bool Userdata::isFinalizerRegistered() const noexcept
+    {
+        return finalizerRegistered_;
+    }
+
+    bool Userdata::isFinalized() const noexcept
+    {
+        return finalized_;
+    }
+
+    std::uint64_t Userdata::finalizerOrder() const noexcept
+    {
+        return finalizerOrder_;
+    }
+
+    void Userdata::markFinalized() noexcept
+    {
+        finalized_ = true;
+    }
+
+    Value Userdata::finalizerHandler() const
+    {
+        return metatable ? metatable->rawGet(Value("__gc")) : Value::nil();
+    }
+
     void NativeFunction::trace(GCVisitor visitor, void* context) const
     {
         // std::function does not expose its captured object graph. Shared handles
@@ -402,7 +601,8 @@ namespace lunara::runtime
                 using T = std::decay_t<decltype(value)>;
                 if constexpr (std::is_same_v<T, TablePtr>
                     || std::is_same_v<T, ClosurePtr>
-                    || std::is_same_v<T, NativeFunctionPtr>)
+                    || std::is_same_v<T, NativeFunctionPtr>
+                    || std::is_same_v<T, UserdataPtr>)
                 {
                     return value.get();
                 }
@@ -425,6 +625,10 @@ namespace lunara::runtime
         {
             return native->get();
         }
+        if (const UserdataPtr* userdata = std::get_if<UserdataPtr>(&value.storage()))
+        {
+            return userdata->get();
+        }
         return nullptr;
     }
 
@@ -446,6 +650,10 @@ namespace lunara::runtime
         else if (const NativeFunctionPtr* native = std::get_if<NativeFunctionPtr>(&value.storage()))
         {
             if (*native) visitor(native->get(), context);
+        }
+        else if (const UserdataPtr* userdata = std::get_if<UserdataPtr>(&value.storage()))
+        {
+            if (*userdata) visitor(userdata->get(), context);
         }
     }
 
@@ -505,7 +713,8 @@ namespace lunara::runtime
                 }
                 else if constexpr (std::is_same_v<First, TablePtr>
                     || std::is_same_v<First, ClosurePtr>
-                    || std::is_same_v<First, NativeFunctionPtr>)
+                    || std::is_same_v<First, NativeFunctionPtr>
+                    || std::is_same_v<First, UserdataPtr>)
                 {
                     return first == second;
                 }
@@ -532,6 +741,29 @@ namespace lunara::runtime
         if (value.isTable()) return "table";
         if (value.isClosure()) return "function";
         if (value.isNativeFunction()) return "function";
+        if (const UserdataPtr userdata = value.asUserdata())
+        {
+            return userdata->typeName().empty() ? "userdata" : userdata->typeName();
+        }
+        if (value.isLightUserdata()) return "lightuserdata";
+        return "unknown";
+    }
+
+    const char* valueTypeName(ValueType type) noexcept
+    {
+        switch (type)
+        {
+            case ValueType::Nil: return "nil";
+            case ValueType::Boolean: return "boolean";
+            case ValueType::Number: return "number";
+            case ValueType::String: return "string";
+            case ValueType::Table: return "table";
+            case ValueType::Function: return "function";
+            case ValueType::Userdata: return "userdata";
+            case ValueType::LightUserdata: return "userdata";
+            case ValueType::Thread: return "thread";
+            case ValueType::Count: break;
+        }
         return "unknown";
     }
 }

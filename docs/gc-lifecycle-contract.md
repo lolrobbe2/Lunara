@@ -198,3 +198,22 @@ Not yet implemented:
 
 The collector remains stop-the-world and single-threaded. Host multithreading
 and parallel/concurrent GC are separate later milestones.
+
+## Stage 12 extension: full userdata finalization
+
+Stage 12 generalizes finalization through `FinalizableObject`, implemented by
+both `Table` and `Userdata`. The managed heap snapshots and orders finalizable
+objects through that interface; it no longer assumes every finalizable object
+is a table.
+
+Full userdata registers a non-nil `__gc` value when
+`Userdata::setMetatable()` installs the metatable. Unlike table finalizers,
+full-userdata finalizers are supported from Lua 5.0 onward. Their registration
+order, temporary collector pin, resurrection, finalizer warnings and shutdown
+handling follow the same heap lifecycle as table finalizers.
+
+The `Userdata` metatable is a strong GC edge. Its `userValues` slots are also
+strong GC edges. A userdata's optional host storage destructor runs once when
+its managed storage is reclaimed or explicitly cleared; it is separate from the
+Lua `__gc` metamethod. The host destructor must not throw, and violations are
+suppressed during noexcept sweeping.

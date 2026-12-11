@@ -465,6 +465,36 @@ namespace lunara::vm
         return heap_.make<Table>();
     }
 
+    runtime::UserdataPtr BytecodeInterpreter::createUserdata(
+        std::size_t size, std::string typeName)
+    {
+        if (isClosed_)
+        {
+            throw std::logic_error("Cannot allocate userdata on a closed interpreter.");
+        }
+        return heap_.make<runtime::Userdata>(size, std::move(typeName));
+    }
+
+    bool BytecodeInterpreter::setTypeMetatable(
+        runtime::ValueType type, runtime::TablePtr metatable) noexcept
+    {
+        if (isClosed_)
+        {
+            return false;
+        }
+        return typeRegistry_.setTypeMetatable(type, std::move(metatable));
+    }
+
+    runtime::TablePtr BytecodeInterpreter::typeMetatable(runtime::ValueType type) const noexcept
+    {
+        return typeRegistry_.typeMetatable(type);
+    }
+
+    runtime::TablePtr BytecodeInterpreter::metatableFor(const runtime::Value& value) const noexcept
+    {
+        return typeRegistry_.metatableFor(value);
+    }
+
     runtime::Value BytecodeInterpreter::getGlobal(const std::string& name) const
     {
         return globals_ ? globals_->rawGet(Value(name)) : Value::nil();
@@ -528,6 +558,7 @@ namespace lunara::vm
             });
 
         globals_.reset();
+        typeRegistry_.clear();
         isClosed_ = true;
         return stats;
     }
@@ -657,13 +688,13 @@ namespace lunara::vm
 
         while (!target.isClosure() && !target.isNativeFunction())
         {
-            const runtime::TablePtr table = target.asTable();
-            if (!table || !table->metatable)
+            const runtime::TablePtr metatable = typeRegistry_.metatableFor(target);
+            if (!metatable)
             {
                 fail(callStack_, location, "Attempt to call a non-function value.");
             }
 
-            const Value callHandler = table->metatable->rawGet(Value(std::string("__call")));
+            const Value callHandler = metatable->rawGet(Value(std::string("__call")));
             if (callHandler.isNil())
             {
                 fail(callStack_, location, "Attempt to call a non-function value.");
@@ -820,7 +851,7 @@ namespace lunara::vm
             }
         };
 
-        const auto isCallableValue = [](Value candidate)
+        const auto isCallableValue = [this](Value candidate)
         {
             constexpr std::size_t MaximumCallMetamethodDepth = 200;
             for (std::size_t depth = 0; depth < MaximumCallMetamethodDepth; ++depth)
@@ -829,12 +860,12 @@ namespace lunara::vm
                 {
                     return true;
                 }
-                const runtime::TablePtr table = candidate.asTable();
-                if (!table || !table->metatable)
+                const runtime::TablePtr metatable = typeRegistry_.metatableFor(candidate);
+                if (!metatable)
                 {
                     return false;
                 }
-                candidate = table->metatable->rawGet(Value(std::string("__call")));
+                candidate = metatable->rawGet(Value(std::string("__call")));
                 if (candidate.isNil())
                 {
                     return false;
@@ -880,12 +911,12 @@ namespace lunara::vm
                     {
                         continue;
                     }
-                    const runtime::TablePtr table = closingValue.asTable();
-                    if (!table || !table->metatable)
+                    const runtime::TablePtr metatable = typeRegistry_.metatableFor(closingValue);
+                    if (!metatable)
                     {
                         makeError(location, "To-be-closed value lost its __close metamethod.");
                     }
-                    const Value closeMethod = table->metatable->rawGet(Value(std::string("__close")));
+                    const Value closeMethod = metatable->rawGet(Value(std::string("__close")));
                     if (!isCallableValue(closeMethod))
                     {
                         makeError(location, "The __close metamethod is not callable.");
@@ -973,7 +1004,8 @@ namespace lunara::vm
                 const SourceLocation location = instruction.location;
                 ++frame.pc;
 
-                const runtime::MetamethodDispatcher metamethods(function.languageVersion);
+                const runtime::MetamethodDispatcher metamethods(
+                    function.languageVersion, 200, &typeRegistry_);
                 const runtime::MetamethodDispatcher::Invoker invokeMetamethod =
                     [this, location](const Value& callable, const std::vector<Value>& values)
                     {
@@ -1918,10 +1950,10 @@ namespace lunara::vm
                         const Value value = readReg(index, location);
                         if (!value.isNil())
                         {
-                            const runtime::TablePtr table = value.asTable();
-                            if (!table || !table->metatable)
+                            const runtime::TablePtr metatable = typeRegistry_.metatableFor(value);
+                            if (!metatable)
                                 makeError(location, "To-be-closed value must provide a __close metamethod.");
-                            const Value closeMethod = table->metatable->rawGet(Value(std::string("__close")));
+                            const Value closeMethod = metatable->rawGet(Value(std::string("__close")));
                             if (!isCallableValue(closeMethod))
                                 makeError(location, "To-be-closed value has no callable __close metamethod.");
                         }
