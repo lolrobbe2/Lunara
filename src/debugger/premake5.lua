@@ -14,6 +14,17 @@ project "lunara-debugger"
         "../../include",
         ".."
     }
+    vpaths
+    {
+        ["Include"] = {
+            "../**.h",
+            "../**.hpp"
+        },
+
+        ["Source"] = {
+            "../**.cpp"
+        }
+    }
 
     files
     {

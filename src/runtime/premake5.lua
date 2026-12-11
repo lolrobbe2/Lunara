@@ -16,6 +16,17 @@ project "lunara-runtime"
         "**.hpp",
         "**.cpp"
     }
+    vpaths
+    {
+        ["Include"] = {
+            "../**.h",
+            "../**.hpp"
+        },
+
+        ["Source"] = {
+            "../**.cpp"
+        }
+    }
 
     targetdir "../../bin/%{cfg.buildcfg}"
     objdir    "../../obj/%{prj.name}/%{cfg.buildcfg}"

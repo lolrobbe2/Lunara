@@ -15,8 +15,22 @@ project "lunara-compiler"
         ".."
     }
 
+    vpaths
+    {
+        ["Include"] = {
+            "../**.h",
+            "../**.hpp"
+        },
+
+        ["Source"] = {
+            "../**.cpp"
+        }
+    }
+
     files
     {
+        "../../include/**.h",
+        "../../include/**.hpp",
         "**.h",
         "**.hpp",
         "**.cpp"
