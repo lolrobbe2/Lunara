@@ -7,6 +7,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -43,7 +44,14 @@ namespace lunara::compiler
         {
             std::size_t blockId = InvalidId;
             std::vector<RegisterIndex> capturedRegisters;
-            bool hasToBeClosedLocal = false;
+            std::vector<RegisterIndex> toBeClosedRegisters;
+            std::vector<std::size_t> localSymbols;
+        };
+
+        struct ScopeExitInfo final
+        {
+            bool requiresClose = false;
+            RegisterIndex firstRegister = 0;
         };
 
         struct LoopState final
@@ -57,6 +65,8 @@ namespace lunara::compiler
             std::string name;
             std::vector<std::size_t> blockPath;
             std::size_t instructionIndex = 0;
+            std::vector<std::size_t> activeSymbols;
+            std::vector<RegisterIndex> activeToBeClosedRegisters;
         };
 
         struct PendingGoto final
@@ -65,6 +75,8 @@ namespace lunara::compiler
             std::vector<std::size_t> blockPath;
             std::size_t instructionIndex = 0;
             SourceLocation location;
+            std::vector<std::size_t> activeSymbols;
+            std::vector<RegisterIndex> activeToBeClosedRegisters;
         };
 
         struct LValue final
@@ -132,6 +144,7 @@ namespace lunara::compiler
                             binding.registerIndex = reserveRegister();
                             binding.scopeIndex = 0;
                             bindings_[symbol.id] = binding;
+                            recordLocalSymbol(symbol.id);
                             break;
                         }
                     }
@@ -180,22 +193,30 @@ namespace lunara::compiler
 
                 if (function.varargName)
                 {
-                    report(CompileError::UnsupportedFeature, function.varargName->location,
-                        "Named Lua 5.5 vararg tables are not lowered yet.");
-                }
-
-                if (function.isVararg && version_ == runtime::LuaVersion::Lua50 && function.body)
-                {
-                    for (const SemanticSymbol& symbol : semantic_.symbols)
+                    const std::size_t symbolId = findDeclaredSymbol(*function.varargName);
+                    if (symbolId == InvalidId)
                     {
-                        if (symbol.kind == SymbolKind::VarargTable
-                            && symbol.declaration.lexeme == "arg"
-                            && symbol.declaration.location.offset == function.body->location.offset)
-                        {
-                            report(CompileError::UnsupportedFeature, symbol.declaration.location,
-                                "Lua 5.0's implicit vararg 'arg' table is not lowered yet.");
-                            break;
-                        }
+                        report(CompileError::UnresolvedName, function.varargName->location,
+                            "The semantic analyzer did not provide a symbol for the named vararg table.");
+                    }
+                    else if (runtime::isAtLeast(version_, runtime::LuaVersion::Lua55))
+                    {
+                        initializeVarargTable(symbolId, function.varargName->location);
+                    }
+                }
+                else if (function.isVararg && version_ == runtime::LuaVersion::Lua50)
+                {
+                    const std::size_t symbolId = findImplicitVarargTable(function.body);
+                    if (symbolId == InvalidId)
+                    {
+                        report(CompileError::UnresolvedName,
+                            function.body ? function.body->location : location,
+                            "The semantic analyzer did not provide Lua 5.0's implicit vararg 'arg' symbol.");
+                    }
+                    else
+                    {
+                        initializeVarargTable(symbolId,
+                            function.body ? function.body->location : location);
                     }
                 }
 
@@ -216,12 +237,13 @@ namespace lunara::compiler
             std::unordered_map<std::size_t, const NameResolution*> resolutions_;
             std::unordered_map<std::size_t, std::size_t> declarations_;
             std::unordered_map<std::size_t, Binding> bindings_;
+            std::unordered_set<std::size_t> capturedSymbols_;
             std::vector<ScopeState> scopes_;
             std::vector<std::size_t> blockPath_;
             std::vector<LoopState> loops_;
             std::vector<LabelState> labels_;
             std::vector<PendingGoto> gotos_;
-            std::unordered_map<std::size_t, bool> scopeExitRequirements_;
+            std::unordered_map<std::size_t, ScopeExitInfo> scopeExitRequirements_;
             std::size_t nextBlockId_ = 1;
             std::uint32_t parameterRegisterCount_ = 0;
 
@@ -237,6 +259,35 @@ namespace lunara::compiler
                 scopes_.push_back(std::move(scope));
             }
 
+            void recordLocalSymbol(std::size_t symbolId)
+            {
+                if (symbolId != InvalidId && !scopes_.empty())
+                {
+                    scopes_.back().localSymbols.push_back(symbolId);
+                }
+            }
+
+            [[nodiscard]] std::vector<std::size_t> activeSymbols() const
+            {
+                std::vector<std::size_t> symbols;
+                for (const ScopeState& scope : scopes_)
+                {
+                    symbols.insert(symbols.end(), scope.localSymbols.begin(), scope.localSymbols.end());
+                }
+                return symbols;
+            }
+
+            [[nodiscard]] std::vector<RegisterIndex> activeToBeClosedRegisters() const
+            {
+                std::vector<RegisterIndex> registers;
+                for (const ScopeState& scope : scopes_)
+                {
+                    registers.insert(registers.end(), scope.toBeClosedRegisters.begin(),
+                        scope.toBeClosedRegisters.end());
+                }
+                return registers;
+            }
+
             void popScope(bool emitClose = true)
             {
                 if (scopes_.empty())
@@ -246,8 +297,8 @@ namespace lunara::compiler
                 ScopeState& scope = scopes_.back();
                 if (scope.blockId != InvalidId)
                 {
-                    scopeExitRequirements_[scope.blockId] =
-                        !scope.capturedRegisters.empty() || scope.hasToBeClosedLocal;
+                    const ScopeExitInfo exitInfo = scopeExitInfo(scope);
+                    scopeExitRequirements_[scope.blockId] = exitInfo;
                 }
                 if (emitClose)
                 {
@@ -358,6 +409,58 @@ namespace lunara::compiler
                 return InvalidId;
             }
 
+            [[nodiscard]] std::size_t findImplicitVarargTable(const BlockPtr& body) const
+            {
+                if (!body)
+                {
+                    return InvalidId;
+                }
+                for (const SemanticSymbol& symbol : semantic_.symbols)
+                {
+                    if (symbol.kind == SymbolKind::VarargTable
+                        && symbol.declaration.lexeme == "arg"
+                        && symbol.declaration.location.offset == body->location.offset)
+                    {
+                        return symbol.id;
+                    }
+                }
+                return InvalidId;
+            }
+
+            void initializeVarargTable(
+                std::size_t symbolId,
+                SourceLocation location)
+            {
+                const RegisterIndex table = reserveRegister(location);
+                Binding binding;
+                binding.kind = Binding::Kind::Local;
+                binding.registerIndex = table;
+                binding.scopeIndex = scopes_.empty() ? 0 : scopes_.size() - 1;
+                bindings_[symbolId] = binding;
+                recordLocalSymbol(symbolId);
+
+                // A named vararg table contains every extra argument at integer
+                // keys 1..n and always records the number of extras in field `n`.
+                emit(Opcode::NewTable, Operand::reg(table),
+                    Operand::immediate(0), Operand::immediate(1), location);
+
+                const RegisterIndex firstVararg = reserveRegister(location);
+                emit(Opcode::Vararg, Operand::reg(firstVararg), Operand::immediate(-1), {}, location);
+                emit(Opcode::SetList, Operand::reg(table), Operand::immediate(1),
+                    Operand::reg(firstVararg), location);
+
+                const RegisterIndex count = reserveRegister(location);
+                emit(Opcode::VarargCount, Operand::reg(count), {}, {}, location);
+                const std::optional<ConstantIndex> countField = constant(
+                    StringConstant{ "n" }, location);
+                if (countField)
+                {
+                    emit(Opcode::SetField, Operand::reg(table),
+                        Operand::constant(*countField), Operand::reg(count), location);
+                }
+
+            }
+
             void bindParameter(std::size_t symbolId, RegisterIndex registerIndex)
             {
                 // Function parameters occupy the first contiguous register slots.
@@ -378,6 +481,7 @@ namespace lunara::compiler
                 binding.registerIndex = registerIndex;
                 binding.scopeIndex = 0;
                 bindings_[symbolId] = binding;
+                recordLocalSymbol(symbolId);
             }
 
             [[nodiscard]] Binding* findBinding(std::size_t symbolId)
@@ -396,6 +500,7 @@ namespace lunara::compiler
                         {
                             scopes_[local->scopeIndex].capturedRegisters.push_back(local->registerIndex);
                         }
+                        capturedSymbols_.insert(symbolId);
                         return *local;
                     }
                     return *local;
@@ -943,74 +1048,109 @@ namespace lunara::compiler
                 SourceLocation location,
                 bool tailCall = false)
             {
-                // Evaluate the callee (or method receiver) before evaluating arguments.
-                RegisterIndex object = 0;
+                // Evaluate the callee (and method lookup, when present) before
+                // evaluating any argument expression.
                 RegisterIndex callee = 0;
+                RegisterIndex receiver = 0;
                 const bool isMethodCall = call.method.has_value();
+                const RegisterIndex implicitArgumentCount = isMethodCall ? 1U : 0U;
+
                 if (isMethodCall)
                 {
-                    object = compileExpression(call.callee);
+                    const RegisterIndex object = compileExpression(call.callee);
+                    const std::optional<RegisterIndex> methodWindow = reserveRegisters(2, location);
+                    if (!methodWindow)
+                    {
+                        return 0;
+                    }
+                    callee = *methodWindow;
+                    receiver = *methodWindow + 1U;
+                    const std::optional<ConstantIndex> methodName = constant(
+                        StringConstant{ owned(call.method->lexeme) }, call.method->location);
+                    if (methodName)
+                    {
+                        emit(Opcode::Self, Operand::reg(callee), Operand::reg(object),
+                            Operand::constant(*methodName), location);
+                    }
+                    else
+                    {
+                        emit(Opcode::LoadNil, Operand::reg(callee), Operand::immediate(1), {}, location);
+                        emit(Opcode::LoadNil, Operand::reg(receiver), Operand::immediate(1), {}, location);
+                    }
                 }
                 else
                 {
                     callee = compileExpression(call.callee);
                 }
 
-                const RegisterIndex implicitArgumentCount = isMethodCall ? 1U : 0U;
-                const RegisterIndex argumentCount = implicitArgumentCount
-                    + static_cast<RegisterIndex>(call.arguments.size());
-                const RegisterIndex callWindowCount = std::max<RegisterIndex>(
-                    1U + argumentCount,
-                    resultCount > 0 ? static_cast<RegisterIndex>(resultCount) : 1U);
-                const std::optional<RegisterIndex> window = reserveRegisters(callWindowCount, location);
+                // Evaluate arguments from left to right. Only the final argument
+                // may expand to an open result range in Lua expression lists.
+                std::vector<RegisterIndex> fixedArguments;
+                fixedArguments.reserve(call.arguments.size());
+                std::optional<RegisterIndex> openArguments;
+                for (std::size_t index = 0; index < call.arguments.size(); ++index)
+                {
+                    const ExpressionPtr& argument = call.arguments[index];
+                    const bool finalArgument = index + 1U == call.arguments.size();
+                    const bool expands = finalArgument && argument
+                        && (std::holds_alternative<CallExpression>(argument->node)
+                            || std::holds_alternative<VarargExpression>(argument->node));
+
+                    if (expands)
+                    {
+                        openArguments = compileExpression(argument, -1);
+                    }
+                    else
+                    {
+                        fixedArguments.push_back(compileExpression(argument));
+                    }
+                }
+
+                const bool hasOpenArguments = openArguments.has_value();
+                const std::uint32_t fixedArgumentCount = implicitArgumentCount
+                    + static_cast<std::uint32_t>(fixedArguments.size());
+                const std::uint32_t minimumWindow = 1U + fixedArgumentCount
+                    + (hasOpenArguments ? 1U : 0U);
+                const std::uint32_t resultWindow = resultCount > 0
+                    ? static_cast<std::uint32_t>(resultCount) : 1U;
+                const std::optional<RegisterIndex> window = reserveRegisters(
+                    std::max(minimumWindow, resultWindow), location);
                 if (!window)
                 {
                     return 0;
                 }
                 const RegisterIndex base = *window;
 
-                // A method lookup is emitted before argument evaluation, preserving
-                // Lua's receiver/method/argument evaluation order.
+                emit(Opcode::Move, Operand::reg(base), Operand::reg(callee), {}, location);
+                RegisterIndex destinationOffset = base + 1U;
                 if (isMethodCall)
                 {
-                    const std::optional<ConstantIndex> methodName = constant(
-                        StringConstant{ owned(call.method->lexeme) }, call.method->location);
-                    if (methodName)
-                    {
-                        emit(Opcode::Self, Operand::reg(base), Operand::reg(object),
-                            Operand::constant(*methodName), location);
-                    }
-                    else
-                    {
-                        emit(Opcode::LoadNil, Operand::reg(base), Operand::immediate(1), {}, location);
-                        emit(Opcode::LoadNil, Operand::reg(base + 1U), Operand::immediate(1), {}, location);
-                    }
+                    emit(Opcode::Move, Operand::reg(destinationOffset++),
+                        Operand::reg(receiver), {}, location);
                 }
-                else
+                for (const RegisterIndex argument : fixedArguments)
                 {
-                    emit(Opcode::Move, Operand::reg(base), Operand::reg(callee), {}, location);
+                    emit(Opcode::Move, Operand::reg(destinationOffset++),
+                        Operand::reg(argument), {}, location);
                 }
 
-                RegisterIndex destinationOffset = base + 1U + implicitArgumentCount;
-                for (std::size_t index = 0; index < call.arguments.size(); ++index)
+                if (openArguments)
                 {
-                    const ExpressionPtr& argument = call.arguments[index];
-                    if (argument && index + 1 == call.arguments.size()
-                        && (std::holds_alternative<CallExpression>(argument->node)
-                            || std::holds_alternative<VarargExpression>(argument->node)))
-                    {
-                        report(CompileError::UnsupportedFeature, argument->location,
-                            "Multi-result expansion in a call argument is not lowered yet.");
-                    }
-                    const RegisterIndex value = compileExpression(argument);
-                    emit(Opcode::Move, Operand::reg(destinationOffset++),
-                        Operand::reg(value), {}, location);
+                    // The source is an open result range. MOVE_RANGE copies all
+                    // values up to the VM's current top and updates that top to
+                    // the end of the destination argument range.
+                    emit(Opcode::MoveRange, Operand::reg(destinationOffset),
+                        Operand::reg(*openArguments), Operand::immediate(-1), location);
                 }
+
+                const std::int64_t argumentCount = hasOpenArguments
+                    ? -1
+                    : static_cast<std::int64_t>(fixedArgumentCount);
 
                 if (tailCall)
                 {
-                    // A tail call replaces the current function frame, so all
-                    // captured locals must be closed before transferring control.
+                    // A tail call is valid only when no to-be-closed local is
+                    // active. Its upvalues are closed before replacing the frame.
                     emitCloseUpvalues(0);
                     emit(Opcode::TailCall, Operand::reg(base),
                         Operand::immediate(argumentCount), {}, location);
@@ -1041,15 +1181,12 @@ namespace lunara::compiler
                 for (std::size_t fieldIndex = 0; fieldIndex < table.fields.size(); ++fieldIndex)
                 {
                     const TableField& field = table.fields[fieldIndex];
-                    if (fieldIndex + 1 == table.fields.size()
-                        && field.kind == TableFieldKind::Array
-                        && field.value
+                    const bool finalArrayField = fieldIndex + 1U == table.fields.size()
+                        && field.kind == TableFieldKind::Array;
+                    const bool expands = finalArrayField && field.value
                         && (std::holds_alternative<CallExpression>(field.value->node)
-                            || std::holds_alternative<VarargExpression>(field.value->node)))
-                    {
-                        report(CompileError::UnsupportedFeature, field.value->location,
-                            "Multi-result expansion in the final array field is not lowered yet.");
-                    }
+                            || std::holds_alternative<VarargExpression>(field.value->node));
+
                     if (field.kind == TableFieldKind::Keyed)
                     {
                         // Lua evaluates a keyed field's key before its value.
@@ -1057,6 +1194,18 @@ namespace lunara::compiler
                         const RegisterIndex value = compileExpression(field.value);
                         emit(Opcode::SetTable, Operand::reg(destination),
                             Operand::reg(key), Operand::reg(value), location);
+                        continue;
+                    }
+
+                    if (expands)
+                    {
+                        const RegisterIndex firstResult = compileExpression(field.value, -1);
+                        // SET_LIST consumes every result from firstResult through
+                        // the current VM top and writes them to consecutive array
+                        // indices starting at arrayIndex.
+                        emit(Opcode::SetList, Operand::reg(destination),
+                            Operand::immediate(static_cast<std::int64_t>(arrayIndex)),
+                            Operand::reg(firstResult), field.value->location);
                         continue;
                     }
 
@@ -1075,7 +1224,7 @@ namespace lunara::compiler
                     {
                         const RegisterIndex key = reserveRegister(location);
                         const std::optional<ConstantIndex> index = constant(
-                            NumberConstant{ std::to_string(arrayIndex++) }, location);
+                            NumberConstant{ std::to_string(arrayIndex) }, location);
                         if (index)
                         {
                             emit(Opcode::LoadConstant, Operand::reg(key),
@@ -1083,6 +1232,7 @@ namespace lunara::compiler
                             emit(Opcode::SetTable, Operand::reg(destination),
                                 Operand::reg(key), Operand::reg(value), location);
                         }
+                        ++arrayIndex;
                     }
                 }
                 return destination;
@@ -1122,7 +1272,7 @@ namespace lunara::compiler
                     const ExpressionPtr& expression = expressions[expressionIndex];
                     const bool isFinal = expressionIndex + 1 == expressions.size();
                     const std::size_t remaining = expectedCount - expressionIndex;
-                    const bool expands = isFinal
+                    const bool expands = isFinal && expression
                         && (std::holds_alternative<CallExpression>(expression->node)
                             || std::holds_alternative<VarargExpression>(expression->node));
 
@@ -1193,6 +1343,7 @@ namespace lunara::compiler
                         binding.registerIndex = destination;
                         binding.scopeIndex = scopes_.empty() ? 0 : scopes_.size() - 1;
                         bindings_[symbolId] = binding;
+                        recordLocalSymbol(symbolId);
                     }
                     if (index < values.size())
                     {
@@ -1204,7 +1355,7 @@ namespace lunara::compiler
                         emit(Opcode::ToBeClosed, Operand::reg(destination), {}, {}, variable.name.location);
                         if (!scopes_.empty())
                         {
-                            scopes_.back().hasToBeClosedLocal = true;
+                            scopes_.back().toBeClosedRegisters.push_back(destination);
                         }
                     }
                 }
@@ -1243,7 +1394,20 @@ namespace lunara::compiler
                 {
                     if (const auto* call = std::get_if<CallExpression>(&statement.values.front()->node))
                     {
-                        (void)compileCall(*call, -1, location, true);
+                        if (!hasActiveToBeClosedLocal())
+                        {
+                            (void)compileCall(*call, -1, location, true);
+                        }
+                        else
+                        {
+                            // Lua does not treat a call as a tail call while a
+                            // to-be-closed local is active: the call must return
+                            // before the caller's closing methods are invoked.
+                            const RegisterIndex firstResult = compileCall(*call, -1, location, false);
+                            emitCloseUpvalues(0);
+                            emit(Opcode::Return, Operand::reg(firstResult),
+                                Operand::immediate(-1), {}, location);
+                        }
                         return;
                     }
                     if (std::holds_alternative<VarargExpression>(statement.values.front()->node))
@@ -1256,12 +1420,39 @@ namespace lunara::compiler
                     }
                 }
 
-                if (!statement.values.empty()
+                const bool expandsFinalValue = !statement.values.empty()
+                    && statement.values.back()
                     && (std::holds_alternative<CallExpression>(statement.values.back()->node)
-                        || std::holds_alternative<VarargExpression>(statement.values.back()->node)))
+                        || std::holds_alternative<VarargExpression>(statement.values.back()->node));
+
+                if (expandsFinalValue)
                 {
-                    report(CompileError::UnsupportedFeature, statement.values.back()->location,
-                        "Open multi-result expansion after fixed return values is not lowered yet.");
+                    std::vector<RegisterIndex> fixedValues;
+                    fixedValues.reserve(statement.values.size() - 1U);
+                    for (std::size_t index = 0; index + 1U < statement.values.size(); ++index)
+                    {
+                        fixedValues.push_back(compileExpression(statement.values[index]));
+                    }
+
+                    const RegisterIndex openValues = compileExpression(statement.values.back(), -1);
+                    const std::optional<RegisterIndex> resultRange = reserveRegisters(
+                        static_cast<RegisterIndex>(fixedValues.size() + 1U), location);
+                    const RegisterIndex firstResult = resultRange.value_or(0);
+
+                    for (std::size_t index = 0; index < fixedValues.size(); ++index)
+                    {
+                        emit(Opcode::Move,
+                            Operand::reg(firstResult + static_cast<RegisterIndex>(index)),
+                            Operand::reg(fixedValues[index]), {}, location);
+                    }
+                    emit(Opcode::MoveRange,
+                        Operand::reg(firstResult + static_cast<RegisterIndex>(fixedValues.size())),
+                        Operand::reg(openValues), Operand::immediate(-1), location);
+
+                    emitCloseUpvalues(0);
+                    emit(Opcode::Return, Operand::reg(firstResult),
+                        Operand::immediate(-1), {}, location);
+                    return;
                 }
 
                 const std::vector<RegisterIndex> values = compileValueList(
@@ -1317,16 +1508,48 @@ namespace lunara::compiler
                 popScope();
             }
 
+            [[nodiscard]] ScopeExitInfo scopeExitInfo(const ScopeState& scope) const noexcept
+            {
+                ScopeExitInfo info;
+                RegisterIndex first = std::numeric_limits<RegisterIndex>::max();
+
+                for (const RegisterIndex captured : scope.capturedRegisters)
+                {
+                    first = std::min(first, captured);
+                }
+                for (const RegisterIndex toBeClosed : scope.toBeClosedRegisters)
+                {
+                    first = std::min(first, toBeClosed);
+                }
+
+                if (first != std::numeric_limits<RegisterIndex>::max())
+                {
+                    info.requiresClose = true;
+                    info.firstRegister = first;
+                }
+                return info;
+            }
+
+            [[nodiscard]] bool hasActiveToBeClosedLocal() const noexcept
+            {
+                return std::any_of(scopes_.begin(), scopes_.end(), [](const ScopeState& scope)
+                {
+                    return !scope.toBeClosedRegisters.empty();
+                });
+            }
+
             void emitCloseForScope(std::size_t scopeIndex)
             {
-                if (scopeIndex >= scopes_.size() || scopes_[scopeIndex].capturedRegisters.empty())
+                if (scopeIndex >= scopes_.size())
                 {
                     return;
                 }
-                const RegisterIndex first = *std::min_element(
-                    scopes_[scopeIndex].capturedRegisters.begin(),
-                    scopes_[scopeIndex].capturedRegisters.end());
-                emit(Opcode::CloseUpvalues, Operand::reg(first));
+
+                const ScopeExitInfo info = scopeExitInfo(scopes_[scopeIndex]);
+                if (info.requiresClose)
+                {
+                    emit(Opcode::Close, Operand::reg(info.firstRegister));
+                }
             }
 
             void emitCloseUpvalues(std::size_t firstScope)
@@ -1334,14 +1557,17 @@ namespace lunara::compiler
                 RegisterIndex first = std::numeric_limits<RegisterIndex>::max();
                 for (std::size_t index = firstScope; index < scopes_.size(); ++index)
                 {
-                    for (const RegisterIndex captured : scopes_[index].capturedRegisters)
+                    const ScopeExitInfo info = scopeExitInfo(scopes_[index]);
+                    if (info.requiresClose)
                     {
-                        first = std::min(first, captured);
+                        first = std::min(first, info.firstRegister);
                     }
                 }
                 if (first != std::numeric_limits<RegisterIndex>::max())
                 {
-                    emit(Opcode::CloseUpvalues, Operand::reg(first));
+                    // CLOSE unwinds both captured upvalues and to-be-closed values
+                    // from the given register upward, in reverse declaration order.
+                    emit(Opcode::Close, Operand::reg(first));
                 }
             }
 
@@ -1423,6 +1649,170 @@ namespace lunara::compiler
                 loops_.pop_back();
             }
 
+            void bindLoopVariable(const Token& token, RegisterIndex registerIndex)
+            {
+                const std::size_t symbolId = findDeclaredSymbol(token);
+                if (symbolId == InvalidId)
+                {
+                    report(CompileError::UnresolvedName, token.location,
+                        "The semantic analyzer did not provide a symbol for loop variable '"
+                            + owned(token.lexeme) + "'.");
+                    return;
+                }
+
+                Binding binding;
+                binding.kind = Binding::Kind::Local;
+                binding.registerIndex = registerIndex;
+                binding.scopeIndex = scopes_.empty() ? 0 : scopes_.size() - 1U;
+                bindings_[symbolId] = binding;
+                recordLocalSymbol(symbolId);
+            }
+
+            void compileNumericFor(const NumericForStatement& statement, SourceLocation location)
+            {
+                // The initial, limit, and step expressions are evaluated once,
+                // in source order, before the loop variable becomes visible.
+                const RegisterIndex initial = compileExpression(statement.initial);
+                const RegisterIndex limit = compileExpression(statement.limit);
+                RegisterIndex step = 0;
+                if (statement.step)
+                {
+                    step = compileExpression(statement.step);
+                }
+                else
+                {
+                    step = reserveRegister(location);
+                    const std::optional<ConstantIndex> one = constant(NumberConstant{ "1" }, location);
+                    if (one)
+                    {
+                        emit(Opcode::LoadConstant, Operand::reg(step),
+                            Operand::constant(*one), {}, location);
+                    }
+                }
+
+                // Numeric loop control uses four consecutive registers:
+                // index, limit, step, and the visible loop variable.
+                const std::optional<RegisterIndex> control = reserveRegisters(4, location);
+                if (!control)
+                {
+                    return;
+                }
+                const RegisterIndex base = *control;
+                emit(Opcode::Move, Operand::reg(base), Operand::reg(initial), {}, location);
+                emit(Opcode::Move, Operand::reg(base + 1U), Operand::reg(limit), {}, location);
+                emit(Opcode::Move, Operand::reg(base + 2U), Operand::reg(step), {}, location);
+
+                pushScope();
+                bindLoopVariable(statement.variable, base + 3U);
+                const RegisterIndex condition = reserveRegister(location);
+
+                // FOR_PREP normalizes the control values and tests the first
+                // iteration. FOR_LOOP advances and tests subsequent iterations.
+                emit(Opcode::NumericForPrepare, Operand::reg(base),
+                    Operand::reg(condition), {}, location);
+                const std::size_t exitJump = emitJump(
+                    Opcode::JumpIfFalse, location, condition);
+                const std::size_t bodyStart = builder_.instructionCount();
+
+                loops_.push_back({ scopes_.size(), {} });
+                compileBlock(statement.body, {});
+                emit(Opcode::NumericForLoop, Operand::reg(base),
+                    Operand::reg(condition), {}, location);
+                const std::size_t repeatJump = emitJump(
+                    Opcode::JumpIfTrue, location, condition);
+                patchJump(repeatJump, bodyStart, location);
+
+                const std::size_t exit = builder_.instructionCount();
+                patchJump(exitJump, exit, location);
+                for (const std::size_t jump : loops_.back().breakJumps)
+                {
+                    patchJump(jump, exit, location);
+                }
+                loops_.pop_back();
+                popScope();
+            }
+
+            void compileGenericFor(const GenericForStatement& statement, SourceLocation location)
+            {
+                if (statement.variables.empty())
+                {
+                    report(CompileError::InvalidAst, location,
+                        "A generic for-loop must declare at least one control variable.");
+                    return;
+                }
+
+                // Lua 5.4 added a fourth generic-for control value: the closing
+                // value, which behaves like a to-be-closed local for the loop.
+                const std::size_t controlValueCount = runtime::isAtLeast(
+                    version_, runtime::LuaVersion::Lua54) ? 4U : 3U;
+                const std::vector<RegisterIndex> values = compileValueList(
+                    statement.values, controlValueCount, location);
+
+                if (statement.variables.size()
+                    > static_cast<std::size_t>(std::numeric_limits<RegisterIndex>::max() - 4U))
+                {
+                    report(CompileError::RegisterLimitExceeded, location,
+                        "The generic for-loop declares too many control variables.");
+                    return;
+                }
+
+                const RegisterIndex variableCount =
+                    static_cast<RegisterIndex>(statement.variables.size());
+                const std::optional<RegisterIndex> control = reserveRegisters(
+                    4U + variableCount, location);
+                if (!control)
+                {
+                    return;
+                }
+                const RegisterIndex base = *control;
+
+                for (std::size_t index = 0; index < controlValueCount; ++index)
+                {
+                    emit(Opcode::Move, Operand::reg(base + static_cast<RegisterIndex>(index)),
+                        Operand::reg(values[index]), {}, location);
+                }
+                if (controlValueCount == 3U)
+                {
+                    emit(Opcode::LoadNil, Operand::reg(base + 3U),
+                        Operand::immediate(1), {}, location);
+                }
+
+                pushScope();
+                for (std::size_t index = 0; index < statement.variables.size(); ++index)
+                {
+                    bindLoopVariable(statement.variables[index],
+                        base + 4U + static_cast<RegisterIndex>(index));
+                }
+
+                if (controlValueCount == 4U)
+                {
+                    emit(Opcode::ToBeClosed, Operand::reg(base + 3U), {}, {}, location);
+                    scopes_.back().toBeClosedRegisters.push_back(base + 3U);
+                }
+
+                const RegisterIndex condition = reserveRegister(location);
+                const std::size_t loopStart = builder_.instructionCount();
+                emit(Opcode::GenericForCall, Operand::reg(base),
+                    Operand::immediate(variableCount), {}, location);
+                emit(Opcode::GenericForLoop, Operand::reg(base),
+                    Operand::reg(condition), {}, location);
+                const std::size_t exitJump = emitJump(
+                    Opcode::JumpIfFalse, location, condition);
+                loops_.push_back({ scopes_.size(), {} });
+                compileBlock(statement.body, {});
+                const std::size_t repeatJump = emitJump(Opcode::Jump, location);
+                patchJump(repeatJump, loopStart, location);
+
+                const std::size_t exit = builder_.instructionCount();
+                patchJump(exitJump, exit, location);
+                for (const std::size_t jump : loops_.back().breakJumps)
+                {
+                    patchJump(jump, exit, location);
+                }
+                loops_.pop_back();
+                popScope();
+            }
+
             void compileStatement(const StatementPtr& statement)
             {
                 if (!statement)
@@ -1491,6 +1881,7 @@ namespace lunara::compiler
                             binding.registerIndex = destination;
                             binding.scopeIndex = scopes_.empty() ? 0 : scopes_.size() - 1;
                             bindings_[symbolId] = binding;
+                            recordLocalSymbol(symbolId);
                         }
                         const RegisterIndex closure = compileNestedFunction(node.function, false, statement->location);
                         emit(Opcode::Move, Operand::reg(destination), Operand::reg(closure), {}, statement->location);
@@ -1536,18 +1927,22 @@ namespace lunara::compiler
                     }
                     else if constexpr (std::is_same_v<T, LabelStatement>)
                     {
-                        labels_.push_back({ owned(node.label.lexeme), blockPath_, builder_.instructionCount() });
+                        labels_.push_back({ owned(node.label.lexeme), blockPath_,
+                            builder_.instructionCount(), activeSymbols(), activeToBeClosedRegisters() });
                     }
                     else if constexpr (std::is_same_v<T, GotoStatement>)
                     {
                         const std::size_t jump = emitJump(Opcode::Jump, statement->location);
-                        gotos_.push_back({ owned(node.label.lexeme), blockPath_, jump, statement->location });
+                        gotos_.push_back({ owned(node.label.lexeme), blockPath_, jump,
+                            statement->location, activeSymbols(), activeToBeClosedRegisters() });
                     }
-                    else if constexpr (std::is_same_v<T, NumericForStatement>
-                        || std::is_same_v<T, GenericForStatement>)
+                    else if constexpr (std::is_same_v<T, NumericForStatement>)
                     {
-                        report(CompileError::UnsupportedNode, statement->location,
-                            "Numeric and generic for-loop lowering is not implemented in this stage.");
+                        compileNumericFor(node, statement->location);
+                    }
+                    else if constexpr (std::is_same_v<T, GenericForStatement>)
+                    {
+                        compileGenericFor(node, statement->location);
                     }
                     else if constexpr (std::is_same_v<T, InvalidStatement>)
                     {
@@ -1585,23 +1980,75 @@ namespace lunara::compiler
                     }
                     else
                     {
-                        bool leavesManagedScope = false;
+                        RegisterIndex firstRegisterToClose = std::numeric_limits<RegisterIndex>::max();
                         for (std::size_t index = target->blockPath.size();
                             index < jump.blockPath.size(); ++index)
                         {
                             const auto scopeRequirement = scopeExitRequirements_.find(jump.blockPath[index]);
-                            if (scopeRequirement != scopeExitRequirements_.end() && scopeRequirement->second)
+                            if (scopeRequirement != scopeExitRequirements_.end()
+                                && scopeRequirement->second.requiresClose)
                             {
-                                leavesManagedScope = true;
-                                break;
+                                firstRegisterToClose = std::min(
+                                    firstRegisterToClose,
+                                    scopeRequirement->second.firstRegister);
                             }
                         }
-                        if (leavesManagedScope)
+
+                        // A goto can leave a local's scope without leaving its
+                        // surrounding block (for example, jumping backward over
+                        // a declaration). Compare the active-local sets captured
+                        // at the goto and label to detect those edges as well.
+                        const std::unordered_set<std::size_t> targetSymbols(
+                            target->activeSymbols.begin(), target->activeSymbols.end());
+                        for (const std::size_t symbolId : jump.activeSymbols)
                         {
-                            report(CompileError::UnsupportedFeature, jump.location,
-                                "A goto leaving a scope with captured or <close> locals requires close-edge lowering, which is not implemented yet.");
+                            if (targetSymbols.contains(symbolId)
+                                || (symbolId >= semantic_.symbols.size()))
+                            {
+                                continue;
+                            }
+
+                            const SemanticSymbol& symbol = semantic_.symbols[symbolId];
+                            if (!capturedSymbols_.contains(symbolId) && !symbol.isToBeClosed)
+                            {
+                                continue;
+                            }
+
+                            const auto binding = bindings_.find(symbolId);
+                            if (binding != bindings_.end()
+                                && binding->second.kind == Binding::Kind::Local)
+                            {
+                                firstRegisterToClose = std::min(
+                                    firstRegisterToClose, binding->second.registerIndex);
+                            }
                         }
-                        patchJump(jump.instructionIndex, target->instructionIndex, jump.location);
+
+                        const std::unordered_set<RegisterIndex> targetCloseRegisters(
+                            target->activeToBeClosedRegisters.begin(),
+                            target->activeToBeClosedRegisters.end());
+                        for (const RegisterIndex registerIndex : jump.activeToBeClosedRegisters)
+                        {
+                            if (!targetCloseRegisters.contains(registerIndex))
+                            {
+                                firstRegisterToClose = std::min(firstRegisterToClose, registerIndex);
+                            }
+                        }
+
+                        if (firstRegisterToClose != std::numeric_limits<RegisterIndex>::max())
+                        {
+                            // Route the goto through a cleanup trampoline. The trampoline
+                            // closes every captured or to-be-closed value in the scopes
+                            // being exited, then transfers control to the actual label.
+                            const std::size_t cleanupStart = builder_.instructionCount();
+                            emit(Opcode::Close, Operand::reg(firstRegisterToClose), {}, {}, jump.location);
+                            const std::size_t cleanupJump = emitJump(Opcode::Jump, jump.location);
+                            patchJump(cleanupJump, target->instructionIndex, jump.location);
+                            patchJump(jump.instructionIndex, cleanupStart, jump.location);
+                        }
+                        else
+                        {
+                            patchJump(jump.instructionIndex, target->instructionIndex, jump.location);
+                        }
                     }
                 }
             }

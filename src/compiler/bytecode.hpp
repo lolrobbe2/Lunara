@@ -134,6 +134,41 @@ namespace lunara::compiler
      *
      * This is Lunara's internal instruction set, not a promise of binary
      * compatibility with any official Lua VM bytecode format.
+     *
+     * The Stage 7 open-range and loop contracts are:
+     *
+     * - MoveRange: A=destination register, B=source register, C=count. A count
+     *   of -1 copies from B through the current VM top, using overlap-safe
+     *   movement, and updates the top to the end of the destination range.
+     * - VarargCount: A=destination register; writes the number of extra call
+     *   arguments available to the current variadic function.
+     * - NumericForPrepare: A=base of four registers (index, limit, step,
+     *   visible value), B=boolean result register. Converts/checks the initial
+     *   controls and writes whether the first iteration should execute.
+     * - NumericForLoop: A=same numeric-for base, B=boolean result register.
+     *   Before replacing the visible value at A+3, closes any captured upvalue
+     *   for that iteration's variable. It then advances the index, checks the
+     *   bound, updates the visible value, and reports whether to iterate again.
+     *   This gives closures created in different iterations distinct values.
+     * - GenericForCall: A=base of four control registers followed by N result
+     *   registers, B=N. Calls the iterator with state and control values and
+     *   writes N results beginning at A+4. It closes captured loop-result
+     *   upvalues from a previous iteration before overwriting those registers.
+     * - GenericForLoop: A=generic-for base, B=boolean result register. If the
+     *   first iterator result at A+4 is non-nil, copies it to the control slot
+     *   A+2 and writes true; otherwise writes false.
+     * - SetList: A=table register, B=first one-based array index, C=first value
+     *   register. Copies values from C through the current VM top into
+     *   consecutive table indices, then restores the VM top to A+1.
+     * - Close: A=first register to unwind. Closes to-be-closed values and
+     *   captured upvalues at or above A in reverse register/declaration order.
+     *   Closing can invoke user code and can fail; the interpreter must preserve
+     *   Lua's error-unwinding rules when integrating this operation with calls.
+     * - ToBeClosed: A=register to add to the current scope's closing stack.
+     *
+     * These contracts are consumed by the future interpreter; the IR compiler
+     * does not execute them. See docs/bytecode-instruction-contract.md for the
+     * complete calling convention and version-specific notes.
      */
     enum class Opcode
     {
@@ -142,6 +177,7 @@ namespace lunara::compiler
         LoadBoolean,
         LoadConstant,
         Move,
+        MoveRange,
 
         GetUpvalue,
         SetUpvalue,
@@ -186,6 +222,7 @@ namespace lunara::compiler
         TailCall,
         Return,
         Vararg,
+        VarargCount,
         Closure,
 
         NumericForPrepare,
@@ -194,15 +231,17 @@ namespace lunara::compiler
         GenericForLoop,
         SetList,
         CloseUpvalues,
+        Close,
         ToBeClosed
     };
 
     /**
      * @brief One typed bytecode instruction and its original source location.
      *
-     * Operand conventions are defined by the Opcode documentation in
-     * bytecode.hpp and by the compiler's lowering rules. Unused operands must
-     * remain empty.
+     * Operand conventions are defined by the opcode contract in
+     * docs/bytecode-instruction-contract.md. Unused operands must remain empty.
+     * Open-result operations use the VM's current result-top boundary; they
+     * must not be interpreted as fixed-size register ranges.
      */
     struct Instruction final
     {
@@ -271,7 +310,9 @@ namespace lunara::compiler
         InvalidUpvalue,
         InvalidNestedFunction,
         MissingJumpOffset,
-        InvalidJumpTarget
+        InvalidJumpTarget,
+        InvalidOperandType,
+        InvalidOperandValue
     };
 
     /** @brief Describes a bytecode verification failure. */
