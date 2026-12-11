@@ -102,9 +102,12 @@ This is not yet a complete implementation of Lua's metamethod system:
 - Type-wide metatables are not available, so strings, numbers, booleans, and
   functions cannot receive their shared type metatables yet.
 - Userdata and thread values are not implemented.
-- `__gc`, weak tables, finalizers, and tracing garbage collection are not
-  implemented.
-- The current `shared_ptr` object model does not reclaim reference cycles.
+- Stage 10 introduces explicit tracing cycle collection for VM-managed tables,
+  closures, native functions and upvalue cells. Weak tables, ephemerons, `__gc`
+  and finalizers are still not implemented.
+- Root discovery currently uses a conservative `shared_ptr::use_count()` bridge;
+  references hidden in native callback captures can retain cycles. See
+  `memory-management-contract.md`.
 - Full version-specific numeric/string coercion and every edge case in error
   propagation still require conformance work.
 - Standard libraries are not included in this stage.

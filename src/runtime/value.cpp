@@ -1,4 +1,6 @@
 #include <runtime/value.hpp>
+#include <runtime/closure.hpp>
+
 
 #include <cmath>
 #include <functional>
@@ -11,6 +13,33 @@
 
 namespace lunara::runtime
 {
+    namespace
+    {
+        void traceTableKey(const TableKey& key, GCVisitor visitor, void* context)
+        {
+            std::visit(
+                [visitor, context](const auto& value)
+                {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, TablePtr>
+                        || std::is_same_v<T, NativeFunctionPtr>)
+                    {
+                        if (value)
+                        {
+                            visitor(value.get(), context);
+                        }
+                    }
+                    else if constexpr (std::is_same_v<T, ClosurePtr>)
+                    {
+                        if (value)
+                        {
+                            visitor(value.get(), context);
+                        }
+                    }
+                },
+                key.storage);
+        }
+    }
     Value::Value(bool value) noexcept
         : storage_(value)
     {
@@ -207,6 +236,66 @@ namespace lunara::runtime
                 return length;
             }
             ++length;
+        }
+    }
+
+    void Table::trace(GCVisitor visitor, void* context) const
+    {
+        if (visitor == nullptr)
+        {
+            return;
+        }
+
+        if (metatable)
+        {
+            visitor(metatable.get(), context);
+        }
+
+        for (const auto& [key, value] : entries)
+        {
+            traceTableKey(key, visitor, context);
+            traceValueReferences(value, visitor, context);
+        }
+    }
+
+    void Table::clearReferences() noexcept
+    {
+        entries.clear();
+        metatable.reset();
+    }
+
+    void NativeFunction::trace(GCVisitor visitor, void* context) const
+    {
+        // std::function does not expose its captured object graph. Shared handles
+        // retained by native callback captures therefore appear as external roots.
+        (void)visitor;
+        (void)context;
+    }
+
+    void NativeFunction::clearReferences() noexcept
+    {
+        callback = {};
+        name.clear();
+    }
+
+    void traceValueReferences(const Value& value, GCVisitor visitor, void* context)
+    {
+        if (visitor == nullptr)
+        {
+            return;
+        }
+
+        if (const TablePtr* table = std::get_if<TablePtr>(&value.storage()))
+        {
+            if (*table) visitor(table->get(), context);
+        }
+        else if (const ClosurePtr* closure = std::get_if<ClosurePtr>(&value.storage()))
+        {
+            if (*closure) visitor(closure->get(), context);
+        }
+        else if (const NativeFunctionPtr* native = std::get_if<NativeFunctionPtr>(&value.storage()))
+        {
+            if (*native) visitor(native->get(), context);
         }
     }
 

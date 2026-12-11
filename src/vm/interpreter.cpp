@@ -1,4 +1,5 @@
 #include <vm/interpreter.hpp>
+#include <runtime/closure.hpp>
 #include <runtime/metamethods.hpp>
 
 #include <algorithm>
@@ -19,7 +20,7 @@
 namespace lunara::runtime
 {
     /** @brief A captured variable that is either open in a frame or closed. */
-    struct UpvalueCell final
+    struct UpvalueCell final : GCObject
     {
         Value* openValue = nullptr;
         Value closedValue;
@@ -49,14 +50,44 @@ namespace lunara::runtime
                 openValue = nullptr;
             }
         }
+
+        /** @brief Traces the closed value; open values are owned by live VM frames. */
+        void trace(GCVisitor visitor, void* context) const override
+        {
+            if (openValue == nullptr)
+            {
+                traceValueReferences(closedValue, visitor, context);
+            }
+        }
+
+        /** @brief Drops the captured value when the upvalue cell is unreachable. */
+        void clearReferences() noexcept override
+        {
+            openValue = nullptr;
+            closedValue = Value::nil();
+        }
     };
 
-    /** @brief A bytecode function and the shared cells supplying its upvalues. */
-    struct Closure final
+    void Closure::trace(GCVisitor visitor, void* context) const
     {
-        std::shared_ptr<const compiler::FunctionPrototype> prototype;
-        std::vector<std::shared_ptr<UpvalueCell>> upvalues;
-    };
+        if (visitor == nullptr)
+        {
+            return;
+        }
+        for (const std::shared_ptr<UpvalueCell>& upvalue : upvalues)
+        {
+            if (upvalue)
+            {
+                visitor(upvalue.get(), context);
+            }
+        }
+    }
+
+    void Closure::clearReferences() noexcept
+    {
+        upvalues.clear();
+        prototype.reset();
+    }
 }
 
 namespace lunara::vm
@@ -372,9 +403,10 @@ namespace lunara::vm
                 && left.isInteger() && right.isInteger();
         }
 
-        [[nodiscard]] std::shared_ptr<UpvalueCell> makeClosedUpvalue(Value value)
+        [[nodiscard]] std::shared_ptr<UpvalueCell> makeClosedUpvalue(
+            runtime::ManagedHeap& heap, Value value)
         {
-            auto cell = std::make_shared<UpvalueCell>();
+            std::shared_ptr<UpvalueCell> cell = heap.make<UpvalueCell>();
             cell->closedValue = std::move(value);
             return cell;
         }
@@ -386,14 +418,14 @@ namespace lunara::vm
     }
 
     BytecodeInterpreter::BytecodeInterpreter(InterpreterOptions options)
-        : options_(options), globals_(std::make_shared<Table>())
+        : options_(options), heap_(), globals_(heap_.make<Table>())
     {
     }
 
     void BytecodeInterpreter::registerNative(std::string name,
         runtime::NativeCallback callback)
     {
-        auto native = std::make_shared<runtime::NativeFunction>();
+        std::shared_ptr<runtime::NativeFunction> native = heap_.make<runtime::NativeFunction>();
         native->name = name;
         native->callback = std::move(callback);
         (void)globals_->rawSet(Value(std::move(name)), Value(std::move(native)));
@@ -402,6 +434,11 @@ namespace lunara::vm
     runtime::TablePtr BytecodeInterpreter::globalEnvironment() const noexcept
     {
         return globals_;
+    }
+
+    runtime::TablePtr BytecodeInterpreter::createTable()
+    {
+        return heap_.make<Table>();
     }
 
     runtime::Value BytecodeInterpreter::getGlobal(const std::string& name) const
@@ -414,10 +451,34 @@ namespace lunara::vm
         return globals_->rawSet(Value(name), std::move(value));
     }
 
+    runtime::GarbageCollectionStats BytecodeInterpreter::collectGarbage()
+    {
+        if (isExecuting_)
+        {
+            throw std::logic_error(
+                "Garbage collection is only allowed at an interpreter safepoint.");
+        }
+        return heap_.collect();
+    }
+
+    std::size_t BytecodeInterpreter::managedObjectCount() const noexcept
+    {
+        return heap_.objectCount();
+    }
+
     ExecutionResult BytecodeInterpreter::execute(const compiler::BytecodeChunk& chunk,
         std::span<const runtime::Value> arguments)
     {
         ExecutionResult result;
+        if (isExecuting_)
+        {
+            result.error = RuntimeError{
+                "Reentrant execution on the same interpreter instance is not supported.",
+                {},
+                callStack_
+            };
+            return result;
+        }
         remainingInstructions_ = options_.instructionLimit;
         currentCallDepth_ = 0;
         callStack_.clear();
@@ -437,7 +498,7 @@ namespace lunara::vm
 
         auto rootPrototype = std::make_shared<FunctionPrototype>(chunk.mainFunction);
         rootPrototype->languageVersion = chunk.languageVersion;
-        auto root = std::make_shared<Closure>();
+        std::shared_ptr<Closure> root = heap_.make<Closure>();
         root->prototype = std::move(rootPrototype);
         root->upvalues.reserve(root->prototype->upvalues.size());
 
@@ -445,14 +506,22 @@ namespace lunara::vm
         {
             if (descriptor.name == "_ENV")
             {
-                root->upvalues.push_back(makeClosedUpvalue(Value(globals_)));
+                root->upvalues.push_back(makeClosedUpvalue(heap_, Value(globals_)));
             }
             else
             {
-                root->upvalues.push_back(makeClosedUpvalue(Value::nil()));
+                root->upvalues.push_back(makeClosedUpvalue(heap_, Value::nil()));
             }
         }
 
+        struct ExecutionFlagReset final
+        {
+            bool& flag;
+            ~ExecutionFlagReset() { flag = false; }
+        };
+
+        isExecuting_ = true;
+        const ExecutionFlagReset executionFlagReset{ isExecuting_ };
         try
         {
             result.values = executeClosure(root,
@@ -998,7 +1067,7 @@ namespace lunara::vm
                     case Opcode::NewTable:
                     {
                         const RegisterIndex destination = registerAt(instruction.a, location, "A");
-                        writeReg(destination, Value(std::make_shared<Table>()), location);
+                        writeReg(destination, Value(heap_.make<Table>()), location);
                         break;
                     }
 
@@ -1536,7 +1605,7 @@ namespace lunara::vm
                         if (childIndex >= function.nestedFunctions.size())
                             makeError(location, "Nested function index is outside the prototype list.");
                         const FunctionPrototype& childPrototype = function.nestedFunctions[childIndex];
-                        auto child = std::make_shared<Closure>();
+                        std::shared_ptr<Closure> child = heap_.make<Closure>();
                         child->prototype = std::make_shared<FunctionPrototype>(childPrototype);
                         child->upvalues.reserve(childPrototype.upvalues.size());
                         for (const compiler::UpvalueDescriptor& descriptor : childPrototype.upvalues)
@@ -1549,7 +1618,7 @@ namespace lunara::vm
                                 auto iterator = frame.openUpvalues.find(captureIndex);
                                 if (iterator == frame.openUpvalues.end())
                                 {
-                                    auto cell = std::make_shared<UpvalueCell>();
+                                    std::shared_ptr<UpvalueCell> cell = heap_.make<UpvalueCell>();
                                     cell->openValue = &frame.registers[captureIndex];
                                     frame.openUpvalues.emplace(captureIndex, cell);
                                     child->upvalues.push_back(std::move(cell));

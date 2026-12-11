@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <compiler/bytecode.hpp>
+#include <runtime/managed_heap.hpp>
 #include <runtime/value.hpp>
 
 namespace lunara::vm
@@ -49,9 +50,10 @@ namespace lunara::vm
      *
      * The runtime implements primitive values, tables, table metatables,
      * closures, upvalues, native callbacks, and the core instruction set.
-     * General table metamethod dispatch is provided by the runtime. Type-wide
-     * metatables, userdata, coroutines, standard libraries, and cycle-collecting
-     * garbage collection are separate runtime milestones.
+     * Managed tables, closures, native functions and upvalue cells participate
+     * in an explicit tracing collection. Collection is manual at VM safepoints;
+     * it is not automatically scheduled yet. Type-wide metatables, userdata,
+     * coroutines and standard libraries remain separate runtime milestones.
      */
     class BytecodeInterpreter final
     {
@@ -75,18 +77,37 @@ namespace lunara::vm
         /** @brief Gets the persistent global environment table. */
         [[nodiscard]] runtime::TablePtr globalEnvironment() const noexcept;
 
+        /** @brief Allocates a table registered with this interpreter's managed heap. */
+        [[nodiscard]] runtime::TablePtr createTable();
+
         /** @brief Reads a global value from the persistent environment. */
         [[nodiscard]] runtime::Value getGlobal(const std::string& name) const;
 
         /** @brief Writes a global value into the persistent environment. */
         [[nodiscard]] bool setGlobal(const std::string& name, runtime::Value value);
 
+        /**
+         * @brief Runs a full tracing collection at a VM safepoint.
+         *
+         * Call only when no bytecode/native callback is executing. Calling this
+         * during execute() throws std::logic_error. The interpreter is currently
+         * single-threaded; concurrent collection is not supported.
+         *
+         * @return Statistics for the collection cycle.
+         */
+        [[nodiscard]] runtime::GarbageCollectionStats collectGarbage();
+
+        /** @brief Returns the number of registered managed objects still alive. */
+        [[nodiscard]] std::size_t managedObjectCount() const noexcept;
+
     private:
         struct State;
         InterpreterOptions options_;
+        runtime::ManagedHeap heap_;
         runtime::TablePtr globals_;
         std::uint64_t remainingInstructions_ = 0;
         std::size_t currentCallDepth_ = 0;
+        bool isExecuting_ = false;
         std::vector<std::string> callStack_;
 
         [[nodiscard]] std::vector<runtime::Value> invoke(

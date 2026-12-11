@@ -10,6 +10,8 @@
 #include <variant>
 #include <vector>
 
+#include <runtime/managed_heap.hpp>
+
 namespace lunara::runtime
 {
     struct NilValue final
@@ -24,6 +26,7 @@ namespace lunara::runtime
     using TablePtr = std::shared_ptr<Table>;
     using ClosurePtr = std::shared_ptr<Closure>;
     using NativeFunctionPtr = std::shared_ptr<NativeFunction>;
+
 
     /**
      * @brief A runtime value used by the Lunara interpreter.
@@ -127,7 +130,7 @@ namespace lunara::runtime
      * semantics. Regular indexing, assignment, operators, and calls are routed
      * through the runtime metamethod dispatcher in the VM.
      */
-    struct Table final
+    struct Table final : GCObject
     {
         std::unordered_map<TableKey, Value, TableKeyHash> entries;
         TablePtr metatable;
@@ -138,15 +141,25 @@ namespace lunara::runtime
         [[nodiscard]] bool rawSet(const Value& key, Value value);
         /** @brief Returns the length of the contiguous one-based array prefix. */
         [[nodiscard]] std::size_t rawLength() const;
+
+        /** @brief Reports table values, object keys and its metatable to the collector. */
+        void trace(GCVisitor visitor, void* context) const override;
+        /** @brief Releases all table entries and its metatable during sweeping. */
+        void clearReferences() noexcept override;
     };
 
     using NativeCallback = std::function<std::vector<Value>(std::span<const Value>)>;
 
     /** @brief Host-provided function callable from Lunara bytecode. */
-    struct NativeFunction final
+    struct NativeFunction final : GCObject
     {
         std::string name;
         NativeCallback callback;
+
+        /** @brief Native callback captures are conservatively treated as external roots. */
+        void trace(GCVisitor visitor, void* context) const override;
+        /** @brief Releases the callback and name when the function is unreachable. */
+        void clearReferences() noexcept override;
     };
 
     /** @brief Tests Lua truthiness: only nil and false are false. */
@@ -157,4 +170,7 @@ namespace lunara::runtime
 
     /** @brief Formats a value for diagnostics and basic native functions. */
     [[nodiscard]] std::string valueToString(const Value& value);
+
+    /** @brief Reports any managed object referenced by a runtime value. */
+    void traceValueReferences(const Value& value, GCVisitor visitor, void* context);
 }
