@@ -6,6 +6,7 @@
 namespace lunara::runtime {
 enum class LuaVersion : std::uint16_t
 {
+    Lua50 = 500,
     Lua51 = 501,
     Lua52 = 502,
     Lua53 = 503,
