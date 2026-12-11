@@ -1,0 +1,6 @@
+version: v5.0.0-beta8
+libraries:
+  catchorg/catch2:
+    version: '*'
+  jarro2783/cxxopts:
+    version: '*'

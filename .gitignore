@@ -1,0 +1,11 @@
+.vscode/
+libraries/
+premake-system.lua
+obj/
+.vs/
+**.vcxproj
+**.filters
+**.slnx
+**.sln
+**.user
+bin/
