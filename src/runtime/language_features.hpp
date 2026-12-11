@@ -74,32 +74,34 @@ namespace lunara::runtime
         return false;
     }
 
+    namespace detail {
+    inline constexpr LanguageFeatureInfo featureInfos[] = {
+        {LanguageFeature::GotoAndLabels, LuaVersion::Lua52, "goto and labels"},
+        {LanguageFeature::LexicalEnvironmentUpvalue, LuaVersion::Lua52,
+         "lexical environment upvalue"},
+        {LanguageFeature::IntegerSubtype, LuaVersion::Lua53, "integer subtype"},
+        {LanguageFeature::FloorDivisionOperator, LuaVersion::Lua53, "floor division operator"},
+        {LanguageFeature::BitwiseOperators, LuaVersion::Lua53, "bitwise operators"},
+        {LanguageFeature::LocalConstAttribute, LuaVersion::Lua54, "local const attribute"},
+        {LanguageFeature::LocalCloseAttribute, LuaVersion::Lua54, "local close attribute"},
+        {LanguageFeature::GenericForClosingValue, LuaVersion::Lua54, "generic for closing value"},
+        {LanguageFeature::GlobalDeclarations, LuaVersion::Lua55, "global declarations"},
+        {LanguageFeature::NamedVarargTable, LuaVersion::Lua55, "named vararg table"},
+        {LanguageFeature::ReadOnlyForLoopVariables, LuaVersion::Lua55,
+         "read-only for-loop variables"}};
+    }
     /** @brief Returns metadata for a known feature, or nullptr for an invalid value. */
-    [[nodiscard]] constexpr const LanguageFeatureInfo* featureInfo(
-        LanguageFeature feature) noexcept
+    [[nodiscard]] constexpr const LanguageFeatureInfo* featureInfo(LanguageFeature feature) noexcept
     {
-        constexpr LanguageFeatureInfo features[] = {
-            { LanguageFeature::GotoAndLabels, LuaVersion::Lua52, "goto and labels" },
-            { LanguageFeature::LexicalEnvironmentUpvalue, LuaVersion::Lua52, "lexical environment upvalue" },
-            { LanguageFeature::IntegerSubtype, LuaVersion::Lua53, "integer subtype" },
-            { LanguageFeature::FloorDivisionOperator, LuaVersion::Lua53, "floor division operator" },
-            { LanguageFeature::BitwiseOperators, LuaVersion::Lua53, "bitwise operators" },
-            { LanguageFeature::LocalConstAttribute, LuaVersion::Lua54, "local const attribute" },
-            { LanguageFeature::LocalCloseAttribute, LuaVersion::Lua54, "local close attribute" },
-            { LanguageFeature::GenericForClosingValue, LuaVersion::Lua54, "generic for closing value" },
-            { LanguageFeature::GlobalDeclarations, LuaVersion::Lua55, "global declarations" },
-            { LanguageFeature::NamedVarargTable, LuaVersion::Lua55, "named vararg table" },
-            { LanguageFeature::ReadOnlyForLoopVariables, LuaVersion::Lua55, "read-only for-loop variables" }
-        };
-        for (const LanguageFeatureInfo& info : features)
-        {
-            if (info.feature == feature)
-            {
+        for (const LanguageFeatureInfo& info : detail::featureInfos) {
+            if (info.feature == feature) {
                 return &info;
             }
         }
+
         return nullptr;
     }
+    
     /** @brief Returns whether text is a reserved keyword in the selected Lua version. */
     [[nodiscard]] constexpr bool isKeyword(std::string_view text, LuaVersion version) noexcept
     {

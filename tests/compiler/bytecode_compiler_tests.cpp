@@ -164,12 +164,13 @@ TEST_CASE("Bytecode compiler expands final multi-result call arguments", "[compi
     REQUIRE(pipeline.compiled.succeeded());
     const FunctionPrototype& function = pipeline.compiled.chunk->mainFunction;
     REQUIRE(hasOpcode(function, Opcode::MoveRange));
-    REQUIRE(std::any_of(function.instructions.begin(), function.instructions.end(),
-        [](const Instruction& instruction)
-        {
-            return (instruction.opcode == Opcode::Call || instruction.opcode == Opcode::TailCall)
-                && hasImmediate(instruction.b, -1);
-        }));
+    const bool hasOpenArgumentCall = std::any_of(
+        function.instructions.begin(), function.instructions.end(),
+        [](const Instruction& instruction) {
+            return (instruction.opcode == Opcode::Call || instruction.opcode == Opcode::TailCall) &&
+                   hasImmediate(instruction.b, -1);
+        });
+    REQUIRE(hasOpenArgumentCall);
 }
 
 TEST_CASE("Bytecode compiler expands the final array field of a table constructor", "[compiler][bytecode][multireturn]")

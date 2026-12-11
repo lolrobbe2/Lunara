@@ -12,6 +12,7 @@ project "lunara-tests"
         "lunara-vm",
         "lunara-runtime",
         "lunara-compiler",
+        "lunara-libraries",
         "lunara-jit",
         "lunara-aot",
         "lunara-debugger",

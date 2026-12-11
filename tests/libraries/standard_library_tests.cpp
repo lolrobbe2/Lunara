@@ -346,7 +346,7 @@ TEST_CASE("loadfile rejects binary-only modes and supports the configured stdin 
 
     const vm::NativeCallResult loaded = interpreter.call(globals->rawGet(runtime::Value("loadfile")));
     REQUIRE(loaded.succeeded());
-    REQUIRE(loaded.values.front().isClosure() || loaded.values.front().isNativeFunction());
+    REQUIRE((loaded.values.front().isClosure() || loaded.values.front().isNativeFunction()));
     const vm::NativeCallResult executed = interpreter.call(loaded.values.front());
     REQUIRE(executed.succeeded());
     REQUIRE(std::get<std::string>(executed.values.front().storage()) == "return 7\n");
