@@ -64,9 +64,14 @@ namespace lunara::vm
      * Managed tables, closures, native functions and upvalue cells participate
      * in an explicit tracing collection. Table weak modes and table finalizers
      * are supported when metatables are assigned through Table::setMetatable.
+     * Full userdata and per-interpreter type-wide metatables are also supported.
      * Collection is manual at VM safepoints; it is not automatically scheduled
-     * yet. Type-wide metatables, userdata,
-     * coroutines and standard libraries remain separate runtime milestones.
+     * yet. Coroutine values and resumable VM frames remain future work.
+     *
+     * Standard-library installation is a separate subsystem. The current
+     * repository tree references src/libraries from Premake, but does not
+     * contain that directory, so the standard-library stage is not integrated
+     * in this repository snapshot.
      */
     class BytecodeInterpreter final
     {

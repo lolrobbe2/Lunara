@@ -1,5 +1,5 @@
 .vscode/
-libraries/
+/libraries/
 premake-system.lua
 obj/
 .vs/

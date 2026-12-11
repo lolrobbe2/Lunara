@@ -100,4 +100,30 @@ namespace lunara::runtime
         }
         return nullptr;
     }
-}
+    /** @brief Returns whether text is a reserved keyword in the selected Lua version. */
+    [[nodiscard]] constexpr bool isKeyword(std::string_view text, LuaVersion version) noexcept
+    {
+        // Keywords present in every supported Lua version (5.0–5.5).
+        constexpr std::string_view commonKeywords[] = {
+            "and", "break",    "do",     "else", "elseif", "end",   "false",
+            "for", "function", "if",     "in",   "local",  "nil",   "not",
+            "or",  "repeat",   "return", "then", "true",   "until", "while"};
+
+        for (const std::string_view keyword : commonKeywords) {
+            if (text == keyword) {
+                return true;
+            }
+        }
+
+        // Version-specific reserved keywords.
+        if (text == "goto") {
+            return isAtLeast(version, LuaVersion::Lua52);
+        }
+
+        if (text == "global") {
+            return isAtLeast(version, LuaVersion::Lua55);
+        }
+
+        return false;
+    }
+    }

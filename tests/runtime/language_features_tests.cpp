@@ -63,7 +63,7 @@ TEST_CASE("Lua 5.5 language features", "[language-features][lua-5.5]")
 
     REQUIRE(supports(version, LanguageFeature::ReadOnlyForLoopVariables));
 }
-/*
+
 TEST_CASE("Version-specific keywords")
 {
 
@@ -77,7 +77,7 @@ TEST_CASE("Version-specific keywords")
 
     REQUIRE_FALSE(isKeyword("_ENV", LuaVersion::Lua55));
 }
-*/
+
 TEST_CASE("Feature information")
 {
     const LanguageFeatureInfo* info = featureInfo(LanguageFeature::BitwiseOperators);
