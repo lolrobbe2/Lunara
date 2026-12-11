@@ -422,9 +422,29 @@ namespace lunara::vm
     {
     }
 
+    BytecodeInterpreter::~BytecodeInterpreter() noexcept
+    {
+        if (!isClosed_)
+        {
+            try
+            {
+                (void)close();
+            }
+            catch (...)
+            {
+                // Destructors cannot report finalizer failures. Applications
+                // that need warnings should call close() explicitly.
+            }
+        }
+    }
+
     void BytecodeInterpreter::registerNative(std::string name,
         runtime::NativeCallback callback)
     {
+        if (isClosed_)
+        {
+            throw std::logic_error("Cannot register a native function on a closed interpreter.");
+        }
         std::shared_ptr<runtime::NativeFunction> native = heap_.make<runtime::NativeFunction>();
         native->name = name;
         native->callback = std::move(callback);
@@ -438,27 +458,101 @@ namespace lunara::vm
 
     runtime::TablePtr BytecodeInterpreter::createTable()
     {
+        if (isClosed_)
+        {
+            throw std::logic_error("Cannot allocate a table on a closed interpreter.");
+        }
         return heap_.make<Table>();
     }
 
     runtime::Value BytecodeInterpreter::getGlobal(const std::string& name) const
     {
-        return globals_->rawGet(Value(name));
+        return globals_ ? globals_->rawGet(Value(name)) : Value::nil();
     }
 
     bool BytecodeInterpreter::setGlobal(const std::string& name, runtime::Value value)
     {
-        return globals_->rawSet(Value(name), std::move(value));
+        return globals_ && globals_->rawSet(Value(name), std::move(value));
     }
 
     runtime::GarbageCollectionStats BytecodeInterpreter::collectGarbage()
     {
-        if (isExecuting_)
+        if (isClosed_)
+        {
+            throw std::logic_error("Cannot collect garbage on a closed interpreter.");
+        }
+        if (isExecuting_ || isCollecting_)
         {
             throw std::logic_error(
-                "Garbage collection is only allowed at an interpreter safepoint.");
+                "Garbage collection is only allowed at an interpreter safepoint "
+                "and cannot be called from a finalizer.");
         }
-        return heap_.collect();
+
+        isCollecting_ = true;
+        struct CollectionFlagReset final
+        {
+            bool& flag;
+            ~CollectionFlagReset() { flag = false; }
+        } collectionFlagReset{ isCollecting_ };
+
+        return heap_.collect([this](const runtime::Value& finalizer,
+            const runtime::Value& object)
+        {
+            invokeFinalizer(finalizer, object);
+        });
+    }
+
+    runtime::GarbageCollectionStats BytecodeInterpreter::close()
+    {
+        if (isClosed_)
+        {
+            return {};
+        }
+        if (isExecuting_ || isCollecting_)
+        {
+            throw std::logic_error(
+                "Cannot close an interpreter while execution or collection is active.");
+        }
+
+        isCollecting_ = true;
+        struct CollectionFlagReset final
+        {
+            bool& flag;
+            ~CollectionFlagReset() { flag = false; }
+        } collectionFlagReset{ isCollecting_ };
+
+        runtime::GarbageCollectionStats stats = heap_.finalizeAll(
+            [this](const runtime::Value& finalizer, const runtime::Value& object)
+            {
+                invokeFinalizer(finalizer, object);
+            });
+
+        globals_.reset();
+        isClosed_ = true;
+        return stats;
+    }
+
+    bool BytecodeInterpreter::isClosed() const noexcept
+    {
+        return isClosed_;
+    }
+
+    void BytecodeInterpreter::invokeFinalizer(
+        const runtime::Value& finalizer, const runtime::Value& object)
+    {
+        // Use the ordinary call path so callable tables and their __call chains
+        // behave exactly like other calls. A non-callable, non-nil __gc value
+        // becomes a finalizer error; the heap converts it into a warning.
+        try
+        {
+            (void)invoke(finalizer, { object }, {});
+        }
+        catch (const VmException& exception)
+        {
+            // The collector converts this to a warning; finalizer errors do
+            // not escape the collection cycle or replace program execution.
+            throw std::runtime_error(exception.error.message);
+        }
     }
 
     std::size_t BytecodeInterpreter::managedObjectCount() const noexcept
@@ -470,10 +564,20 @@ namespace lunara::vm
         std::span<const runtime::Value> arguments)
     {
         ExecutionResult result;
-        if (isExecuting_)
+        if (isClosed_)
         {
             result.error = RuntimeError{
-                "Reentrant execution on the same interpreter instance is not supported.",
+                "Cannot execute bytecode on a closed interpreter.",
+                {},
+                {}
+            };
+            return result;
+        }
+        if (isExecuting_ || isCollecting_)
+        {
+            result.error = RuntimeError{
+                "Reentrant execution on the same interpreter instance is not supported "
+                "during execution or garbage collection.",
                 {},
                 callStack_
             };

@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
+#include <string>
+#include <vector>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -8,6 +11,7 @@
 namespace lunara::runtime
 {
     class GCObject;
+    class Value;
     struct ManagedHeapState;
 
     /**
@@ -24,7 +28,7 @@ namespace lunara::runtime
      * Managed objects keep their heap state alive, while the heap registry keeps
      * only weak object references. This avoids making the registry itself a root.
      */
-    class GCObject
+    class GCObject : public std::enable_shared_from_this<GCObject>
     {
     public:
         GCObject() = default;
@@ -42,12 +46,29 @@ namespace lunara::runtime
         virtual void trace(GCVisitor visitor, void* context) const = 0;
 
         /**
+         * @brief Reports every physically owned edge, including weak table entries.
+         *
+         * Root accounting needs to subtract all shared handles owned by managed
+         * objects. Weak edges are included here even though `trace()` deliberately
+         * omits them from the reachability graph. Most GC objects have no weak
+         * edges, so the default implementation delegates to `trace()`.
+         */
+        virtual void traceAll(GCVisitor visitor, void* context) const
+        {
+            trace(visitor, context);
+        }
+
+        /**
          * @brief Releases all references owned by an unreachable object.
          *
          * This operation is called only after the collector has proved that the
          * object is not reachable from an external root.
          */
         virtual void clearReferences() noexcept = 0;
+
+    protected:
+        /** @brief Keeps a registered finalizable object alive until a later GC cycle. */
+        void pinForFinalization();
 
     private:
         std::shared_ptr<ManagedHeapState> heapState_;
@@ -70,6 +91,12 @@ namespace lunara::runtime
         std::size_t objectsReclaimed = 0;
         /** @brief Number of registered live objects remaining after collection. */
         std::size_t objectsAfter = 0;
+        /** @brief Number of finalizer invocation attempts, including failures. */
+        std::size_t finalizersRun = 0;
+        /** @brief Number of finalizer failures or unavailable invokers. */
+        std::size_t finalizerErrors = 0;
+        /** @brief Non-propagating warnings produced by finalizer failures. */
+        std::vector<std::string> finalizerWarnings;
     };
 
     /**
@@ -87,12 +114,19 @@ namespace lunara::runtime
     class ManagedHeap final
     {
     public:
+        /**
+         * @brief Invokes a language-level finalizer for an unreachable object.
+         *
+         * The first argument is the current `__gc` value and the second is the
+         * object being finalized. The VM owns callable resolution and execution.
+         */
+        using FinalizerInvoker = std::function<void(const Value&, const Value&)>;
         ManagedHeap();
         ManagedHeap(const ManagedHeap&) = delete;
         ManagedHeap& operator=(const ManagedHeap&) = delete;
         ManagedHeap(ManagedHeap&&) noexcept = default;
         ManagedHeap& operator=(ManagedHeap&&) noexcept = default;
-        ~ManagedHeap() = default;
+        ~ManagedHeap() noexcept;
 
         /**
          * @brief Allocates and registers a managed object.
@@ -115,15 +149,31 @@ namespace lunara::runtime
         }
 
         /**
-         * @brief Collects unreachable managed objects and breaks their cycles.
+         * @brief Runs a stop-the-world collection, weak-table cleanup and finalizers.
          *
-         * The collector is conservative around references hidden inside native
-         * callback captures: those references appear as external roots and may
-         * retain otherwise unreachable objects. This prevents premature frees.
+         * Finalizer exceptions are converted to warnings in the returned
+         * statistics and are never propagated to the caller. A finalizer
+         * invoker is required to execute registered language-level handlers.
          *
-         * @return Counts describing the completed collection cycle.
+         * @param finalizerInvoker VM callback used to invoke callable `__gc` values.
+         * @return Counts and warnings for the completed collection cycle.
          */
-        [[nodiscard]] GarbageCollectionStats collect();
+        [[nodiscard]] GarbageCollectionStats collect(
+            const FinalizerInvoker& finalizerInvoker = {});
+
+        /**
+         * @brief Runs all remaining finalizers during runtime shutdown.
+         *
+         * Unlike a regular collection, shutdown finalizes all registered live
+         * objects regardless of reachability, in reverse registration order.
+         * Object references are then cleared; resurrection has no effect after
+         * the owning runtime is closed.
+         *
+         * @param finalizerInvoker VM callback used to invoke callable `__gc` values.
+         * @return Finalizer counts and non-propagating warnings.
+         */
+        [[nodiscard]] GarbageCollectionStats finalizeAll(
+            const FinalizerInvoker& finalizerInvoker = {});
 
         /** @brief Returns the number of registered objects that are still alive. */
         [[nodiscard]] std::size_t objectCount() const noexcept;

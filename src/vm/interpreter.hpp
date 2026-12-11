@@ -51,8 +51,10 @@ namespace lunara::vm
      * The runtime implements primitive values, tables, table metatables,
      * closures, upvalues, native callbacks, and the core instruction set.
      * Managed tables, closures, native functions and upvalue cells participate
-     * in an explicit tracing collection. Collection is manual at VM safepoints;
-     * it is not automatically scheduled yet. Type-wide metatables, userdata,
+     * in an explicit tracing collection. Table weak modes and table finalizers
+     * are supported when metatables are assigned through Table::setMetatable.
+     * Collection is manual at VM safepoints; it is not automatically scheduled
+     * yet. Type-wide metatables, userdata,
      * coroutines and standard libraries remain separate runtime milestones.
      */
     class BytecodeInterpreter final
@@ -60,6 +62,7 @@ namespace lunara::vm
     public:
         /** @brief Constructs an interpreter with execution limits. */
         explicit BytecodeInterpreter(InterpreterOptions options = {});
+        ~BytecodeInterpreter() noexcept;
 
         /**
          * @brief Executes a bytecode chunk's main function.
@@ -70,6 +73,21 @@ namespace lunara::vm
         [[nodiscard]] ExecutionResult execute(
             const compiler::BytecodeChunk& chunk,
             std::span<const runtime::Value> arguments = {});
+
+        /**
+         * @brief Finalizes all live managed objects and closes this interpreter.
+         *
+         * Finalizers run in reverse registration order. Errors are returned as
+         * warnings and do not abort shutdown. Resurrection is ignored because
+         * all managed objects are invalidated when the interpreter closes.
+         * Calling close more than once is safe.
+         *
+         * @return Finalizer statistics and any finalizer warnings.
+         */
+        [[nodiscard]] runtime::GarbageCollectionStats close();
+
+        /** @brief Returns whether this interpreter has been closed. */
+        [[nodiscard]] bool isClosed() const noexcept;
 
         /** @brief Registers or replaces a global host function. */
         void registerNative(std::string name, runtime::NativeCallback callback);
@@ -108,12 +126,16 @@ namespace lunara::vm
         std::uint64_t remainingInstructions_ = 0;
         std::size_t currentCallDepth_ = 0;
         bool isExecuting_ = false;
+        bool isCollecting_ = false;
+        bool isClosed_ = false;
         std::vector<std::string> callStack_;
 
         [[nodiscard]] std::vector<runtime::Value> invoke(
             const runtime::Value& callable,
             const std::vector<runtime::Value>& arguments,
             compiler::SourceLocation location);
+
+        void invokeFinalizer(const runtime::Value& finalizer, const runtime::Value& object);
 
         [[nodiscard]] std::vector<runtime::Value> executeClosure(
             const runtime::ClosurePtr& closure,

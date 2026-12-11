@@ -11,24 +11,30 @@ contract.
   AST-to-bytecode compiler, completed lowering, initial VM, and table-owned
   metamethod dispatch. These stages are integrated incrementally; always use
   the actual repository source as the authority for what is present.
-- Stage 10: managed heap and explicit tracing cycle collection. This stage is
-  delivered in `lunara-runtime-stage10.zip`; integration into the user's actual
-  Visual Studio/Premake workspace remains to be verified.
+- Stage 10: managed heap and explicit tracing cycle collection.
+- Stage 11: weak tables, versioned ephemeron processing, table finalizers,
+  resurrection, finalizer warnings and interpreter shutdown. The Stage 11
+  package is `lunara-runtime-stage11.zip`. It builds in the generation
+  environment, but integration into the user's actual Premake/Visual Studio
+  workspace still needs verification.
 
 ## Planned sequence
 
-### Stage 11 — GC lifecycle, weak tables and finalizers
+### Stage 11 — GC lifecycle, weak tables and finalizers — completed
 
-- Define Lua-version-specific weak-key and weak-value semantics, including
-  ephemeron processing where required.
-- Add finalizable-object registration and `__gc` execution.
-- Specify finalizer ordering, errors, resurrection and interaction with
-  collection before implementing the callback queue.
-- Ensure finalizers cannot run from inside a partially mutated collection pass.
-- Add deterministic tests for weak references, resurrection, finalizer errors
-  and repeated collection.
+- Added weak-key and weak-value table behavior for managed objects.
+- Added Lua 5.2+ ephemeron fixed-point processing and the legacy Lua 5.0/5.1
+  weak-key lifetime behavior.
+- Added Lua 5.2+ table `__gc` registration, reverse-order finalization,
+  finalizer warnings, resurrection and re-registration.
+- Added interpreter shutdown finalization and collection/reentrancy guards.
+- Added deterministic tests for weak references, ephemerons, finalizers,
+  resurrection, errors and shutdown.
+- Remaining limits: no userdata finalizers (userdata is not implemented), no
+  strings as collectable objects, conservative `shared_ptr::use_count()` roots,
+  and no automatic/incremental/generational or concurrent collection.
 
-### Stage 12 — Complete runtime type model and type-wide metatables
+### Stage 12 — Complete runtime type model and type-wide metatables — next
 
 - Add the type registry for strings, numbers, booleans, functions and other
   runtime categories where the selected Lua version supports the behavior.
@@ -56,11 +62,11 @@ contract.
 Implement libraries as versioned modules on stable runtime primitives:
 
 1. Base library and error/assert/protected-call behavior.
-2. Coroutine library after coroutine/thread state semantics are specified.
-3. Table and string libraries, with version-appropriate behavior.
-4. Math library and random-state design.
-5. UTF-8 library only for versions that define it, plus package/io/os/debug as
-   separately scoped modules with host capability and security boundaries.
+2. Table and string libraries, with version-appropriate behavior.
+3. Math library and random-state design.
+4. UTF-8 library only for versions that define it.
+5. Package, I/O, OS and debug libraries as separately scoped modules with host
+   capability and security boundaries. Add the coroutine library with Stage 15.
 
 Do not expose unsupported functions merely because another Lua release has
 those functions. Every library API needs a version availability test.

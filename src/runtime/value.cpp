@@ -2,6 +2,7 @@
 #include <runtime/closure.hpp>
 
 
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -15,6 +16,8 @@ namespace lunara::runtime
 {
     namespace
     {
+        std::atomic<std::uint64_t> nextFinalizerOrder{ 1 };
+
         void traceTableKey(const TableKey& key, GCVisitor visitor, void* context)
         {
             std::visit(
@@ -239,6 +242,56 @@ namespace lunara::runtime
         }
     }
 
+    void Table::setMetatable(TablePtr value, LuaVersion version)
+    {
+        languageVersion_ = version;
+        metatable = std::move(value);
+
+        // Lua 5.2 introduced table finalizers. The object is registered when
+        // its metatable is assigned, not when __gc is added later.
+        if (isAtLeast(version, LuaVersion::Lua52)
+            && metatable
+            && !metatable->rawGet(Value("__gc")).isNil()
+            && (!finalizerRegistered_ || finalized_))
+        {
+            // Reinstalling a finalizable metatable after its previous finalizer
+            // ran registers the object for another finalization cycle.
+            finalizerRegistered_ = true;
+            finalized_ = false;
+            finalizerOrder_ = nextFinalizerOrder.fetch_add(1, std::memory_order_relaxed);
+            pinForFinalization();
+        }
+    }
+
+    WeakTableMode Table::weakMode() const
+    {
+        WeakTableMode mode;
+        if (!metatable)
+        {
+            return mode;
+        }
+
+        const Value modeValue = metatable->rawGet(Value("__mode"));
+        const std::string* modeText = std::get_if<std::string>(&modeValue.storage());
+        if (modeText == nullptr)
+        {
+            return mode;
+        }
+
+        // Lua 5.0-5.3 define __mode by the presence of 'k'/'v'. Lua 5.4+
+        // specifies exactly "k", "v", or "kv" as valid mode strings.
+        if (isAtLeast(languageVersion_, LuaVersion::Lua54))
+        {
+            mode.weakKeys = *modeText == "k" || *modeText == "kv";
+            mode.weakValues = *modeText == "v" || *modeText == "kv";
+            return mode;
+        }
+
+        mode.weakKeys = modeText->find('k') != std::string::npos;
+        mode.weakValues = modeText->find('v') != std::string::npos;
+        return mode;
+    }
+
     void Table::trace(GCVisitor visitor, void* context) const
     {
         if (visitor == nullptr)
@@ -251,11 +304,74 @@ namespace lunara::runtime
             visitor(metatable.get(), context);
         }
 
+        const WeakTableMode mode = weakMode();
+        const bool ephemeron = mode.weakKeys && !mode.weakValues
+            && isAtLeast(languageVersion_, LuaVersion::Lua52);
+
+        for (const auto& [key, value] : entries)
+        {
+            if (!mode.weakKeys)
+            {
+                traceTableKey(key, visitor, context);
+            }
+
+            // Before Lua 5.2, weak-key tables still kept their values alive.
+            // Lua 5.2+ uses ephemeron semantics: values are visited separately
+            // only after the collector proves the key is reachable.
+            if (!mode.weakValues && !ephemeron)
+            {
+                traceValueReferences(value, visitor, context);
+            }
+        }
+    }
+
+    void Table::traceAll(GCVisitor visitor, void* context) const
+    {
+        if (visitor == nullptr)
+        {
+            return;
+        }
+
+        if (metatable)
+        {
+            visitor(metatable.get(), context);
+        }
+
+        // Count all shared handles, including weak fields. The collector uses
+        // this pass only to distinguish externally held roots from internal
+        // shared_ptr ownership; weak edges are excluded from the mark pass.
         for (const auto& [key, value] : entries)
         {
             traceTableKey(key, visitor, context);
             traceValueReferences(value, visitor, context);
         }
+    }
+
+    bool Table::isFinalizerRegistered() const noexcept
+    {
+        return finalizerRegistered_;
+    }
+
+    bool Table::isFinalized() const noexcept
+    {
+        return finalized_;
+    }
+
+    std::uint64_t Table::finalizerOrder() const noexcept
+    {
+        return finalizerOrder_;
+    }
+
+    void Table::markFinalized() noexcept
+    {
+        finalized_ = true;
+    }
+
+    bool Table::usesEphemeronSemantics() const
+    {
+        const WeakTableMode mode = weakMode();
+        return mode.weakKeys && !mode.weakValues
+            && isAtLeast(languageVersion_, LuaVersion::Lua52);
     }
 
     void Table::clearReferences() noexcept
@@ -276,6 +392,40 @@ namespace lunara::runtime
     {
         callback = {};
         name.clear();
+    }
+
+    const GCObject* managedObjectFromTableKey(const TableKey& key) noexcept
+    {
+        return std::visit(
+            [](const auto& value) -> const GCObject*
+            {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, TablePtr>
+                    || std::is_same_v<T, ClosurePtr>
+                    || std::is_same_v<T, NativeFunctionPtr>)
+                {
+                    return value.get();
+                }
+                return nullptr;
+            },
+            key.storage);
+    }
+
+    const GCObject* managedObjectFromValue(const Value& value) noexcept
+    {
+        if (const TablePtr* table = std::get_if<TablePtr>(&value.storage()))
+        {
+            return table->get();
+        }
+        if (const ClosurePtr* closure = std::get_if<ClosurePtr>(&value.storage()))
+        {
+            return closure->get();
+        }
+        if (const NativeFunctionPtr* native = std::get_if<NativeFunctionPtr>(&value.storage()))
+        {
+            return native->get();
+        }
+        return nullptr;
     }
 
     void traceValueReferences(const Value& value, GCVisitor visitor, void* context)

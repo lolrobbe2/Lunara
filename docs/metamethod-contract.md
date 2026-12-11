@@ -102,9 +102,9 @@ This is not yet a complete implementation of Lua's metamethod system:
 - Type-wide metatables are not available, so strings, numbers, booleans, and
   functions cannot receive their shared type metatables yet.
 - Userdata and thread values are not implemented.
-- Stage 10 introduces explicit tracing cycle collection for VM-managed tables,
-  closures, native functions and upvalue cells. Weak tables, ephemerons, `__gc`
-  and finalizers are still not implemented.
+- Stages 10–11 introduce explicit tracing cycle collection, weak tables,
+  Lua 5.2+ ephemerons, table `__gc` finalizers, resurrection and shutdown
+  finalization for VM-managed objects. See `gc-lifecycle-contract.md`.
 - Root discovery currently uses a conservative `shared_ptr::use_count()` bridge;
   references hidden in native callback captures can retain cycles. See
   `memory-management-contract.md`.
@@ -114,7 +114,7 @@ This is not yet a complete implementation of Lua's metamethod system:
 - The VM remains single-threaded. No AsmJit/JIT integration is included.
 
 These limitations are deliberate boundaries for this stage. They must not be
-confused with complete Lua 5.0–5.5 compatibility.
+confused with complete Lua 5.0–latest compatibility.
 
 ## References
 

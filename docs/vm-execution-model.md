@@ -1,11 +1,11 @@
-# Lunara VM execution model — Stages 8 and 9
+# Lunara VM execution model — Stages 8 through 11
 
 ## Scope
 
 Stage 8 introduced the first executable implementation for Lunara's own
 register-based bytecode. Stage 9 adds table-owned metamethod dispatch and
 callable-table handling. Together, these are still an initial runtime slice,
-not a claim of complete Lua 5.0–5.5 compatibility.
+not a claim of complete Lua 5.0–latest compatibility.
 
 The interpreter consumes `compiler::BytecodeChunk` and executes its main
 `compiler::FunctionPrototype`. It does not read or write official Lua binary
@@ -113,18 +113,19 @@ carry a source location and a call-stack snapshot.
   implemented; Stage 9 supports table-owned metatables.
 - Standard libraries are not installed automatically; host applications can
   register native functions.
-- Stage 10 adds a managed heap and explicit stop-the-world tracing collection
-  for VM-allocated tables, closures, native functions and upvalue cells. The
-  collector can reclaim unreachable cycles among these traced objects.
+- Stages 10–11 add a managed heap with explicit stop-the-world tracing
+  collection, weak tables, Lua 5.2+ ephemerons, table finalizers, resurrection,
+  warning capture, and interpreter shutdown finalization.
 - Collection is manual through `BytecodeInterpreter::collectGarbage()` and must
   only run at VM safepoints. The API rejects collection during an active
-  `execute()` call with `std::logic_error`. There is no automatic threshold or
+  `execute()` call or a finalizer. There is no automatic threshold or
   incremental collection yet.
 - Native callback captures and untraced host references are conservative roots;
   they can retain otherwise unreachable objects. Host-created tables should use
   `BytecodeInterpreter::createTable()` to join the interpreter's heap.
-- Weak tables, ephemerons, `__gc`, finalizers, userdata and threads are not
-  implemented.
+- Userdata and its Lua 5.0/5.1 finalizers, thread values, and weak references
+  to future userdata/thread objects are not implemented. Table `__gc`
+  finalizers are supported from Lua 5.2 onward.
 - The complete Lua 5.0–latest numeric coercion and boundary behaviour is not yet
   implemented.
 - Runtime values do not yet include threads/coroutines, userdata or light
@@ -141,15 +142,14 @@ carry a source location and a call-stack snapshot.
 
 ## Later milestones
 
-1. Runtime conformance: complete numeric/string coercion, precise error-object
-   semantics, type-wide metatables, userdata, and standard libraries.
-2. GC lifecycle: weak tables, ephemerons, `__gc`, finalization and resurrection.
-3. Complete runtime type model and type-wide metatables.
-4. Numeric/conversion conformance and versioned standard libraries.
-5. Lua coroutine execution contexts, kept distinct from host threading.
-6. End-to-end conformance, fuzzing and Windows/MSVC/Premake CI.
-7. JIT backend using the existing AsmJit submodule, after interpreter semantics
-   and bytecode contracts stabilise.
-8. AOT, debugger, bundler and CLI completion.
-9. Host-level multithreading and concurrency, designed separately after the
-   runtime ownership and state model are stable.
+1. Stage 12 runtime type model: type-wide metatables, userdata/light-userdata,
+   object identity and explicit native-handle/root ownership.
+2. Stage 13 numeric and conversion conformance for Lua 5.0 through latest.
+3. Stage 14 versioned standard libraries on stable runtime primitives.
+4. Stage 15 resumable Lua coroutine contexts, distinct from host OS threads.
+5. Stage 16 end-to-end conformance, fuzzing and Windows/MSVC/Premake CI.
+6. Stage 17 JIT backend using the existing AsmJit submodule, after interpreter
+   semantics and bytecode contracts stabilise.
+7. Stage 18 AOT, debugger, bundler and CLI completion.
+8. Stage 19 host-level multithreading, designed after runtime ownership and
+   state isolation are stable.

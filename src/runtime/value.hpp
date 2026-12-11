@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <runtime/managed_heap.hpp>
+#include <runtime/language_features.hpp>
 
 namespace lunara::runtime
 {
@@ -117,6 +118,19 @@ namespace lunara::runtime
         friend bool operator==(const TableKey&, const TableKey&) = default;
     };
 
+    /** @brief Identifies weak-key and weak-value behavior for a Lua table. */
+    struct WeakTableMode final
+    {
+        bool weakKeys = false;
+        bool weakValues = false;
+
+        /** @brief Returns true when either side of an entry is weak. */
+        [[nodiscard]] bool isWeak() const noexcept
+        {
+            return weakKeys || weakValues;
+        }
+    };
+
     /** @brief Hash function for canonical table keys. */
     struct TableKeyHash final
     {
@@ -142,10 +156,45 @@ namespace lunara::runtime
         /** @brief Returns the length of the contiguous one-based array prefix. */
         [[nodiscard]] std::size_t rawLength() const;
 
-        /** @brief Reports table values, object keys and its metatable to the collector. */
+        /**
+         * @brief Assigns a metatable and applies version-specific GC registration.
+         *
+         * A table becomes eligible for `__gc` finalization in Lua 5.2 and later
+         * only when this operation installs a metatable that already contains
+         * a non-nil `__gc` field. Adding `__gc` to the metatable afterwards does
+         * not retroactively register the table.
+         *
+         * @param value New metatable, or null to remove it.
+         * @param version Lua language version governing finalizer/ephemeron rules.
+         */
+        void setMetatable(TablePtr value, LuaVersion version);
+
+        /** @brief Reads the current `__mode` field into weak-key/value flags. */
+        [[nodiscard]] WeakTableMode weakMode() const;
+
+        /** @brief Reports strong table edges according to the current weak mode. */
         void trace(GCVisitor visitor, void* context) const override;
+        /** @brief Reports all physically owned edges for shared-handle root accounting. */
+        void traceAll(GCVisitor visitor, void* context) const override;
         /** @brief Releases all table entries and its metatable during sweeping. */
         void clearReferences() noexcept override;
+
+        /** @brief Returns whether this table was registered for finalization. */
+        [[nodiscard]] bool isFinalizerRegistered() const noexcept;
+        /** @brief Returns whether its registered finalizer has already run. */
+        [[nodiscard]] bool isFinalized() const noexcept;
+        /** @brief Gets the monotonic registration order used for reverse finalization. */
+        [[nodiscard]] std::uint64_t finalizerOrder() const noexcept;
+        /** @brief Marks the registered finalizer as having run, even if it failed. */
+        void markFinalized() noexcept;
+        /** @brief Returns whether weak-key values use ephemeron semantics. */
+        [[nodiscard]] bool usesEphemeronSemantics() const;
+
+    private:
+        LuaVersion languageVersion_ = LuaVersion::Lua55;
+        std::uint64_t finalizerOrder_ = 0;
+        bool finalizerRegistered_ = false;
+        bool finalized_ = false;
     };
 
     using NativeCallback = std::function<std::vector<Value>(std::span<const Value>)>;
@@ -161,6 +210,11 @@ namespace lunara::runtime
         /** @brief Releases the callback and name when the function is unreachable. */
         void clearReferences() noexcept override;
     };
+
+    /** @brief Returns the managed object referenced by a table key, or null for primitive keys. */
+    [[nodiscard]] const GCObject* managedObjectFromTableKey(const TableKey& key) noexcept;
+    /** @brief Returns the managed object referenced by a value, or null for primitive values. */
+    [[nodiscard]] const GCObject* managedObjectFromValue(const Value& value) noexcept;
 
     /** @brief Tests Lua truthiness: only nil and false are false. */
     [[nodiscard]] bool isTruthy(const Value& value) noexcept;

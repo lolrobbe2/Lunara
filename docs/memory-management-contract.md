@@ -1,131 +1,161 @@
-# Lunara managed memory contract — Stage 10
+# Lunara managed memory contract — Stages 10–11
 
 ## Scope
 
-Stage 10 introduces the first managed-object heap and an explicit tracing
-collector. It integrates with the existing `Value` representation and VM
-allocation paths without changing the bytecode format or replacing the public
-`std::shared_ptr`-based object handles.
+Stage 10 introduced the first managed-object heap and explicit tracing cycle
+collection. Stage 11 extends it with weak tables, Lua 5.2+ ephemeron handling,
+table finalizers, resurrection, finalizer warnings, and interpreter shutdown.
+The implementation still uses the public `std::shared_ptr`-based object handles;
+this is a migration bridge, not the intended high-performance heap design.
 
-This is an incremental memory-management foundation, not a fully autonomous
-Lua garbage collector. Collection is explicit and must be requested at a VM
-safepoint. Automatic scheduling, finalizers, weak tables and userdata are later
-milestones.
+Collection is explicit, stop-the-world, single-threaded, and restricted to VM
+safepoints. There is no automatic scheduling, incremental/generational mode,
+concurrent collection, or host-thread safety.
 
 ## Managed objects
 
-The following types derive from `runtime::GCObject`:
+The currently managed types are:
 
-- `Table`: traces its metatable, table-valued keys, closure-valued keys,
-  native-function keys, and all values in its entries.
-- `Closure`: traces its captured upvalue cells.
-- `UpvalueCell`: traces its closed value. Open upvalue cells point into a live
-  frame; those register values are treated as external roots while the frame is
-  active.
-- `NativeFunction`: its `std::function` callback may contain arbitrary C++
-  captures. Those captures are not introspectable, so their referenced objects
-  conservatively appear as external roots rather than being traced as heap edges.
+- `Table`: traces its metatable and strong table entries. Its `traceAll()` also
+  reports weak key/value handles for internal root-count accounting.
+- `Closure`: traces captured upvalue cells.
+- `UpvalueCell`: traces its closed value. Open cells refer to live registers;
+  active frames keep those register values alive.
+- `NativeFunction`: callback captures are opaque to the collector and remain
+  conservative roots.
 
-VM-created tables, closures, upvalue cells and registered native functions are
-allocated through `ManagedHeap::make`. Host code that creates a table intended
-to participate in this interpreter's collection should use
-`BytecodeInterpreter::createTable()` rather than `std::make_shared<Table>()`.
-Objects allocated outside a `ManagedHeap` are not registered or swept by it.
+VM-created objects and host objects intended to participate in collection must
+be created through `ManagedHeap::make()` or a corresponding interpreter factory
+such as `BytecodeInterpreter::createTable()`. Objects created independently with
+`std::make_shared` are not registered or swept by this heap.
 
 ## Root discovery and collection
 
-For compatibility with the current `shared_ptr` Value API, this collector
-counts strong references:
+For compatibility with the current `Value` API, root discovery still relies on
+`shared_ptr::use_count()`:
 
-1. It locks the weak registry entries and temporarily holds one strong handle
-   to every live registered object.
-2. Each managed object reports its outgoing managed-object references through
-   `GCObject::trace`.
-3. For each object, the collector subtracts the number of traced internal
-   incoming references and its one temporary collector handle from
-   `shared_ptr::use_count()`.
-4. Any remaining strong references are treated as external roots.
-5. It marks all managed objects reachable from those roots.
-6. It calls `clearReferences()` on every unmarked object, breaking cycles among
-   unreachable registered objects.
-7. After temporary handles are released, objects whose ownership has expired
-   are removed from the weak registry.
+1. Lock the weak registry and retain a temporary handle to every live object.
+2. Call `traceAll()` to count every internal managed-to-managed shared handle,
+   including weak table entries.
+3. Subtract internal references, the temporary snapshot handle, and explicit
+   collector-owned pins from each object's use count.
+4. Treat any remaining handle as an external root.
+5. Mark the strong graph using `trace()`, which excludes weak table edges.
+6. Iterate Lua 5.2+ ephemeron tables to a fixed point: a weak-key/strong-value
+   entry marks its value only when its key is already reachable.
+7. Identify unreachable finalizable tables, retain them and their strong graph,
+   and repeat ephemeron processing for those newly retained objects.
+8. Clear dead weak entries and invoke eligible finalizers after graph mutation
+   is complete.
+9. Clear references in other unreachable objects, release temporary handles,
+   and prune expired registry entries.
 
-This is deliberately conservative. References hidden in native callback
-captures, in unmanaged C++ objects, or in untraced host structures are treated
-as roots. This can retain memory that could theoretically be reclaimed, but it
-must not free an object that host code still references.
+This root model is conservative. References hidden in native callback captures
+or untraced host structures can be interpreted as external roots and retain
+otherwise unreachable cycles. It must not be used as evidence that the object
+model is thread-safe or ready for automatic/concurrent collection.
 
-## VM integration
+## Weak tables
 
-`BytecodeInterpreter` owns a `runtime::ManagedHeap`. The VM now uses it for:
+Weakness is read from the metatable's `__mode` field at collection time. Weak
+keys and weak values are supported for managed tables, table-valued keys,
+closures, and native functions. Primitive values are not collected. Strings are
+currently byte-string values rather than individually managed heap objects, so
+they are not removed as weak values in this implementation.
 
-- the persistent global environment table;
-- tables created by `Opcode::NewTable`;
-- bytecode closures, including the root chunk closure;
-- captured and closed upvalue cells;
-- native functions installed through `registerNative`.
+Version rules:
 
-Host applications can call:
+- Lua 5.0–5.3: `__mode` is interpreted by the presence of the `k` and `v`
+  characters, matching those manuals.
+- Lua 5.4–5.5: the recognized mode strings are exactly `k`, `v`, and `kv`.
+  Other strings currently produce a strong mode; diagnosing invalid `__mode`
+  values is still a conformance item.
+- Lua 5.0/5.1 weak-key tables retain strong values for the current collection
+  cycle. Lunara models the additional lifetime with a collector-owned deferred
+  handle that does not count as a program root; it is released during the next
+  collection.
+- Lua 5.2+ weak-key/strong-value tables are ephemerons. Processing repeats
+  until no new value becomes reachable, because one ephemeron value can make a
+  key in another ephemeron reachable.
+- If either collectable side of a weak-key/weak-value entry dies, the whole pair
+  is removed.
+- Resurrected/finalizing objects are removed from weak values before their
+  finalizers run, but their weak-key entries are retained until a later cycle.
+  A weak table itself being finalized is left intact for its callback and may
+  only be fully cleaned on a later collection.
+
+Lua 5.4 and 5.5 specify `__mode` as one of the canonical strings `k`, `v`, or
+`kv`; Lua 5.0–5.3 manuals describe character containment. See the versioned
+manuals before changing this behavior.
+
+## Finalizers
+
+Lua 5.2 introduced table finalizers. Lua 5.0/5.1 finalizers apply to full
+userdata through the C API; userdata is not implemented yet, so the current
+runtime only supports table `__gc` finalizers from Lua 5.2 onward.
+
+A table is registered when `Table::setMetatable(metatable, version)` assigns a
+metatable that already has a non-nil `__gc`. Adding `__gc` to a metatable after
+it has been assigned does not retroactively register the table. The current
+`__gc` value is read when the callback runs. Reinstalling a finalizable
+metatable after a previous finalization registers another generation.
+
+Eligible tables are ordered by reverse registration order. A candidate and its
+strongly reachable graph are retained for the finalizer cycle. Weak values to
+objects being finalized are removed before callbacks; weak keys to them are
+removed only in a later cycle. Finalizers run after the collector has completed
+its mark and weak-entry mutation phases, not from inside graph traversal.
+
+Finalizers execute through the VM callable path, including callable-table
+`__call` chains. A non-nil but non-callable `__gc` value produces a call error.
+Finalizer failures become warnings in
+`GarbageCollectionStats::finalizerWarnings`. They do not replace the program's
+runtime error or abort remaining finalizers. Reentrant collection is
+rejected. The implementation is single-threaded and does not support yielding
+from a finalizer.
+
+`BytecodeInterpreter::close()` runs all remaining registered table finalizers
+in reverse registration order, including those still reachable, then clears
+managed references and invalidates the interpreter. Objects allocated during a
+shutdown finalizer are included in the final clear pass, but newly registered
+finalizers are not recursively added to the shutdown invocation snapshot; this
+is a remaining close-conformance item. Resurrection cannot extend an object's
+lifetime beyond runtime shutdown. The destructor calls `close()` automatically,
+but applications should call `close()` explicitly to inspect warnings.
+
+## VM integration and public usage
 
 ```cpp
+runtime::TablePtr table = interpreter.createTable();
+runtime::TablePtr metatable = interpreter.createTable();
+(void)metatable->rawSet(runtime::Value("__mode"), runtime::Value("kv"));
+table->setMetatable(metatable, runtime::LuaVersion::Lua55);
+
 runtime::GarbageCollectionStats stats = interpreter.collectGarbage();
+runtime::GarbageCollectionStats closeStats = interpreter.close();
 ```
 
-`collectGarbage()` must only be called when the interpreter is at a safepoint:
-no bytecode instruction or native callback may be executing. The interpreter
-rejects a collection request made during `execute()` with `std::logic_error`.
-The interpreter is single-threaded, and the collector is not thread-safe. It
-does not run automatically during bytecode execution in this stage.
+Use `setMetatable()` for the selected language version. The legacy public
+`Table::metatable` field remains for compatibility, but direct assignment
+bypasses finalizer registration and should not be used by new code.
 
-The returned statistics include live objects before collection, external root
-count, marked reachable count, objects whose references were cleared, objects
-whose shared ownership expired, and remaining live managed objects.
+## Known limitations and next work
 
-## Lifetime rules
+- Root inference still uses `shared_ptr::use_count()` rather than explicit root
+  handles and a fully audited edge graph.
+- Native callback captures remain conservative roots.
+- Userdata and its Lua 5.0–latest finalizer behavior are not implemented.
+- Type-wide metatables, light userdata, thread values, and weak references to
+  those future value types are not implemented.
+- Strings are not individually managed or collectable objects.
+- Invalid Lua 5.4+ `__mode` values are treated as strong mode rather than
+  reported as runtime errors.
+- Automatic, incremental and generational collection controls, allocation
+  thresholds, and standard-library `collectgarbage` are not implemented.
+- The collector remains stop-the-world and single-threaded. No concurrent or
+  parallel GC phases are implemented.
 
-- The heap registry stores weak references and does not itself keep objects
-  alive.
-- Each managed object retains the heap state so its registration metadata
-  remains valid while the object outlives the interpreter wrapper.
-- A `Value`, `TablePtr`, `ClosurePtr`, or native handle held by host code is an
-  external root while that handle remains alive.
-- An object allocated outside the heap is never swept by this heap.
-- Native callback captures are conservatively rooted and can prevent cycle
-  reclamation. Do not rely on this as a permanent object-lifetime policy; a
-  future native-handle/root API should make these references explicit.
-- `clearReferences()` must be idempotent and `noexcept`; it must not invoke Lua
-  code or finalizers.
-
-## Known limitations
-
-- Collection is explicitly requested; there is no allocation threshold or
-  incremental/step collector yet.
-- Root inference relies on `shared_ptr::use_count()` and complete tracing of
-  managed-to-managed references. This is a migration bridge, not the intended
-  long-term representation for a high-performance VM.
-- References captured inside `std::function` or hidden in host structures are
-  conservatively treated as roots. Such captures can retain otherwise
-  unreachable cycles.
-- Objects allocated outside the interpreter's heap are not managed by it.
-- Finalizers (`__gc`), finalizer ordering/resurrection, weak-value and weak-key
-  tables, userdata and thread objects are not implemented.
-- The collector is stop-the-world and single-threaded. There are no concurrent
-  or parallel GC phases.
-- Collection does not make the interpreter reentrant or thread-safe.
-
-## Next memory/runtime milestones
-
-1. Replace `use_count` root inference with explicit root handles and a fully
-   audited object-edge graph.
-2. Add weak tables and their ephemeron semantics, version by version.
-3. Add finalizer registration, `__gc` invocation, object resurrection rules and
-   deterministic finalizer queue processing.
-4. Introduce userdata and type-wide metatables, then integrate them with GC.
-5. Add allocation accounting and automatic collection thresholds; consider
-   incremental collection only after stop-the-world semantics are stable.
-6. Add stress tests, randomized graph tests, and Lua-version-specific conformance
-   tests before changing the collector's scheduling model.
-
-Host-level multithreading remains a later, separate milestone. The collector
-must not be treated as thread-safe or parallelized as part of this stage.
+The next runtime milestone is the complete type model, type-wide metatables and
+userdata. After that come numeric/conversion conformance, standard libraries,
+Lua coroutines, broad conformance/fuzzing, JIT/AsmJit, tooling, and finally
+host-level multithreading. See `roadmap.md` for the dependency order.

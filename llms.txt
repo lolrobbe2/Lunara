@@ -513,60 +513,72 @@ confirmed.
 
 ## Current development sequence and deferred work
 
-**Completed milestone: Stage 9 — Table-owned metamethod dispatch.** The current
-Stage 9 package and its remaining limitations are documented in the Stage 9
-section below. Do not reimplement that work without first inspecting the
-integrated repository source.
+**Current completed milestone: Stage 11 — GC lifecycle, weak tables and
+finalizers.** The current package is `lunara-runtime-stage11.zip`. It extends
+the Stage 10 heap with weak values/keys, Lua 5.2+ ephemeron fixed-point
+processing, legacy Lua 5.0/5.1 weak-key lifetime handling, table `__gc`
+registration from Lua 5.2+, finalizer ordering, warnings, resurrection,
+re-registration and interpreter shutdown finalization. It also distinguishes
+`__mode` parsing: Lua 5.0–5.3 use character containment, while Lua 5.4–5.5
+recognize `k`, `v` and `kv`. Public headers remain beside their implementation
+files under `src/`; no physical `include/` tree is used.
 
-**Current completed milestone: Stage 10 — Managed heap and explicit cycle
-collection.** The Stage 10 package is `lunara-runtime-stage10.zip`. It adds a
-`GCObject` interface, weak registry, `ManagedHeap::make`, mark/sweep-style cycle
-collection using traced heap edges and conservative `shared_ptr::use_count`
-root discovery, tracing for tables/table keys/metatables/closures/upvalues, and
-VM integration through `BytecodeInterpreter::collectGarbage()` and
-`createTable()`. Collection is manual at safepoints; it is not automatically
-scheduled. Native callback captures and unmanaged host references are
-conservatively treated as roots. This is a migration bridge, not the final
-high-performance heap design. GCC 14.2 and Clang 17 strict C++20 builds passed
-48/48 combined Stage 8, Stage 9 and Stage 10 tests; Clang ASan+UBSan also
-passed 48/48. Execution used a local Catch2-compatible shim, not the user's real
-Catch2/Visual Studio/Premake build. Actual workspace integration is not yet
-confirmed.
+The current collector is still an explicit stop-the-world single-threaded
+collector. It retains the transitional `shared_ptr::use_count()` root-inference
+model; native callback captures remain conservative roots. Strings are not
+managed/collectable objects yet. Userdata and its Lua 5.0/5.1 finalizers,
+type-wide metatables, automatic/incremental/generational collection, the
+standard-library `collectgarbage`, and thread values are not implemented.
+Invalid Lua 5.4+ `__mode` values currently behave as strong mode rather than
+producing a diagnostic. See `docs/gc-lifecycle-contract.md` and
+`docs/memory-management-contract.md` in the Stage 11 package for the exact
+contract and limitations.
 
-**Next milestone: Stage 11 — GC lifecycle, weak tables and finalizers.** Define
-weak-key/value and ephemeron semantics, finalizer registration and `__gc`
-execution, resurrection and ordering, and error handling. Do not run finalizers
-inside a partially-mutated collection pass. Stage 12 will complete type-wide
-metatables, userdata and the runtime type model. Stage 13 will address complete
-numeric/conversion conformance. Stage 14 will add versioned standard libraries.
-Stage 15 will implement Lua coroutines as resumable VM contexts. Stage 16 will
-build end-to-end conformance, fuzzing and Windows/MSVC/Premake CI. Stage 17 is
-JIT/AsmJit integration, only after interpreter semantics and bytecode contracts
-are stable. Stage 18 covers AOT, debugger, bundler and CLI completion. Stage 19
-covers host-level multithreading after runtime ownership and state isolation are
-designed. See `docs/roadmap.md` in Stage 10 for dependencies and guardrails.
+Stage 11 validation in the generation environment: GCC 14.2 and Clang 17
+strict C++20 builds (`-Wall -Wextra -Wpedantic -Werror`) passed **71/71**
+combined Stage 8–11 regression tests. Clang AddressSanitizer and
+UndefinedBehaviorSanitizer also passed **71/71**. The tests use Catch2 v3
+include syntax but were run using a local Catch2-compatible shim, not the
+user's actual Catch2 v3 installation. Windows/MSVC, Visual Studio, Premake and
+the user's actual workspace have not been verified. Integration into the
+actual repository remains to be done by the user.
+
+**Next milestone: Stage 12 — Complete runtime type model and type-wide
+metatables.** Add type-wide metatables for value categories, userdata and
+light-userdata representations, object identity, and explicit native-handle/root
+ownership. Stage 12 should centralize metatable assignment rather than leaving
+callers to mutate `Table::metatable` directly, and should replace or begin
+replacing the conservative callback-capture root assumptions. It must build on
+the Stage 11 weak/finalizer lifecycle without prematurely starting numeric,
+standard-library or concurrency work.
+
+The planned dependency sequence after Stage 12 is: Stage 13 numeric and
+conversion conformance; Stage 14 versioned standard libraries; Stage 15 Lua
+coroutines as resumable VM contexts; Stage 16 end-to-end conformance, fuzzing
+and Windows/MSVC/Premake CI; Stage 17 JIT/AsmJit; Stage 18 AOT, debugger,
+bundler and CLI completion; and Stage 19 host-level multithreading after
+runtime ownership, state isolation and GC coordination are designed. See
+`docs/roadmap.md` for the detailed plan and guardrails.
 
 **Explicitly deferred: JIT/AsmJit.** AsmJit is already present as the
 `external/asmjit` Git submodule (SHA-1 to match the upstream repository), but
-its JIT integration must be implemented later as a separate milestone. Do not
-mix AsmJit API integration into the bytecode compiler or initial interpreter
-work. The bytecode IR should remain usable by the interpreter first, then by a
-later JIT backend.
+JIT integration belongs in Stage 17. Do not mix AsmJit API integration into the
+bytecode compiler, runtime lifecycle or current interpreter implementation.
+Keep the bytecode IR backend-independent and the interpreter as the reference
+execution path and fallback.
 
-**Explicitly deferred: multithreading.** Multithreading/concurrent execution
-must also be designed and implemented later as its own runtime milestone,
-after the basic state, memory, VM and execution semantics are stable. Do not
-introduce thread scheduling, parallel execution, locks, atomics or concurrency
-requirements into the current interpreter/runtime stages unless specifically
-requested. Lua's own coroutine semantics are a separate language/runtime
-feature from host-level multithreaded execution and should not be conflated.
+**Explicitly deferred: host-level multithreading.** The VM and collector remain
+single-threaded. Host concurrency belongs in Stage 19, after independent
+interpreter-state ownership, object sharing rules, shutdown, native callback
+rules and GC coordination have been designed. Do not add thread scheduling,
+parallel execution, locks, atomics or concurrency requirements to the current
+runtime stages. Lua coroutines are a distinct language/runtime feature and are
+planned separately in Stage 15.
 
-AOT, debugger, bundler and CLI integration are further downstream milestones.
-Continue using incremental packages, Doxygen comments for public APIs, and
-Catch2 tests. Be explicit about validation against local shims versus the real
-user Premake/Catch2/Visual Studio build. Keep headers beside their `.cpp` files
-under `src/`; use `vpaths` only to group headers/sources in Visual Studio.
-
+Continue using incremental packages, Doxygen comments for public APIs, Catch2
+tests, and exact notes about which compiler/sanitizer/toolchain actually ran.
+Headers stay beside `.cpp` files under `src/`; use Premake `vpaths` only for
+Visual Studio virtual filters, not a physical `include/` directory.
 
 ### Runtime metamethod dispatch — Stage 9
 
@@ -672,8 +684,10 @@ Important constraints:
 - The use-count root inference is a transitional design. Plan to replace it
   with explicit roots/object handles and a fully audited edge graph before
   optimizing or making collection automatic.
-- Weak tables, ephemerons, `__gc`, finalizers, resurrection, userdata, type-wide
-  metatables and thread objects are not included yet.
+At the end of Stage 10, weak tables, ephemerons, `__gc`, finalizers,
+resurrection, userdata, type-wide metatables and thread objects were not yet
+included. Stage 11 adds table weak references/ephemerons and table finalizers;
+userdata and type-wide metatables remain for Stage 12.
 
 Validation: GCC 14.2 and Clang 17 strict C++20 builds (`-Wall -Wextra
 -Wpedantic -Werror`) passed 48/48 combined Stage 8/9/10 tests. Clang
@@ -682,18 +696,81 @@ v3 include syntax but were run in the generation environment with a local
 Catch2-compatible shim. Not yet verified with the user's real Catch2,
 Visual Studio, MSVC or Premake workspace.
 
+
+### GC lifecycle, weak tables and finalizers — Stage 11
+
+Stage 11 is packaged as `lunara-runtime-stage11.zip`. It follows the user's
+source convention: all headers stay next to `.cpp` files under `src/`; there is
+no separate physical `include/` directory.
+
+New or updated files:
+
+- `src/runtime/managed_heap.hpp/.cpp`: `GCObject::traceAll()`, finalizer
+  callbacks, collector pins, deferred legacy weak-key values, finalization
+  statistics, `ManagedHeap::collect()` and `finalizeAll()`.
+- `src/runtime/value.hpp/.cpp`: `WeakTableMode`, `Table::setMetatable()`,
+  weak-mode parsing, weak-aware mark tracing, full-edge accounting and
+  finalizer registration state.
+- `src/vm/interpreter.hpp/.cpp`: VM invocation of `__gc`, `collectGarbage()`
+  reentrancy guards, `close()`, and automatic shutdown finalization.
+- `tests/runtime/weak_table_tests.cpp`,
+  `tests/runtime/finalizer_tests.cpp`,
+  `tests/vm/finalizer_integration_tests.cpp`.
+- `docs/gc-lifecycle-contract.md`, updated
+  `docs/memory-management-contract.md`, and `docs/roadmap.md`.
+
+Important behavior and boundaries:
+
+- Weakness is read from the table metatable's `__mode` at collection time.
+  Lua 5.0–5.3 recognize `k` and `v` by character containment; Lua 5.4–5.5
+  recognize only the canonical values `k`, `v` and `kv`. Invalid Lua 5.4+
+  mode strings currently produce strong mode rather than a diagnostic.
+- Lua 5.0/5.1 weak-key tables keep values strong for the current cycle and the
+  collector defers their immediate value handle through one later cycle.
+- Lua 5.2+ weak-key/strong-value tables use ephemeron semantics, iterated to a
+  fixed point. Weak values to finalizing objects are removed before callbacks;
+  weak keys to them are removed in a later cycle.
+- Table finalizers register when `Table::setMetatable(mt, version)` installs a
+  metatable that already has non-nil `__gc`; table finalizers are only enabled
+  from Lua 5.2. Lua 5.0/5.1 userdata finalizers await userdata support.
+- Finalizers execute using the normal VM call path, including callable-table
+  `__call`; non-nil but non-callable `__gc` values become warnings. Finalizers
+  are reverse registration order, can resurrect objects, and can be registered
+  again after running. Reentrant collection is rejected.
+- `BytecodeInterpreter::close()` runs remaining table finalizers in reverse
+  order, clears managed references and closes the interpreter. Objects allocated
+  during a shutdown finalizer are cleared too; newly registered finalizers are
+  not recursively added to the shutdown invocation snapshot yet. Explicit close
+  returns warnings; the destructor cannot expose them.
+- Collection remains explicit, stop-the-world and single-threaded. The
+  `shared_ptr::use_count()` root-discovery bridge and conservative native
+  callback roots remain transitional limitations. Strings are not individually
+  collectable yet, and neither userdata nor type-wide metatables exist yet.
+
+Public host code should use `Table::setMetatable(metatable, selectedVersion)`;
+direct assignment to the legacy public `Table::metatable` field bypasses
+finalizer registration. Use `BytecodeInterpreter::createTable()` for host tables
+that should participate in that interpreter's managed heap.
+
+Validation: GCC 14.2 and Clang 17 strict C++20 builds passed 71/71 combined
+Stage 8–11 regression tests. Clang AddressSanitizer and UndefinedBehaviorSanitizer
+also passed 71/71. These tests use a local Catch2-compatible shim, not the user's
+actual Catch2 v3 installation. The user's Windows/MSVC/Premake workspace has
+not been verified.
+
 ## Current next development direction
 
-Proceed with **Stage 11 — GC lifecycle, weak tables and finalizers**, using the
-Stage 10 managed heap as a foundation. Specify version-specific weak-key/value
-and ephemeron behavior, finalizer scheduling, resurrection and error semantics
-before implementing finalizer callbacks. Do not start automatic or incremental
-collection until the root/edge model is made explicit and thoroughly tested.
+Proceed with **Stage 12 — Complete runtime type model and type-wide metatables**.
+Build on Stage 11 without reimplementing its weak-table and finalizer lifecycle.
+The next milestone should add type-wide metatables, userdata/light-userdata,
+centralized metatable assignment, and clearer native-handle/root ownership.
+Replace transitional root-inference mechanisms only with an explicit design and
+regression tests; do not jump directly to concurrent collection.
 
-The full future sequence is recorded in `docs/roadmap.md`: GC lifecycle and weak
-tables; runtime type model/type-wide metatables; numeric and conversion
-conformance; standard libraries; Lua coroutines; end-to-end conformance and
-fuzzing; JIT/AsmJit; AOT/debugger/bundler/CLI; and finally host-level
+The full future sequence is recorded in `docs/roadmap.md`: Stage 12 runtime
+type model; Stage 13 numeric/conversion conformance; Stage 14 standard
+libraries; Stage 15 Lua coroutines; Stage 16 conformance/fuzzing/CI; Stage 17
+JIT/AsmJit; Stage 18 AOT/debugger/bundler/CLI; and finally Stage 19 host-level
 multithreading. Keep this dependency order unless actual implementation
 findings justify revising it.
 
