@@ -9,6 +9,7 @@ project "lunara-tests"
 
     links
     {
+        "lunara-vm",
         "lunara-runtime",
         "lunara-compiler",
         "lunara-jit",

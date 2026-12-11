@@ -50,6 +50,7 @@ include "third_party/asmjit"
 
 group "Runtime"
 
+include "src/vm"
 include "src/runtime"
 
 
@@ -60,7 +61,6 @@ include "src/runtime"
 group "Compiler"
 
 include "src/compiler"
-
 
 -- =========================================================
 -- Execution Engines

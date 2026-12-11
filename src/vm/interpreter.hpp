@@ -1,0 +1,101 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <compiler/bytecode.hpp>
+#include <runtime/value.hpp>
+
+namespace lunara::vm
+{
+    /** @brief Runtime error produced while executing Lunara bytecode. */
+    struct RuntimeError final
+    {
+        std::string message;
+        compiler::SourceLocation location;
+        std::vector<std::string> callStack;
+    };
+
+    /** @brief Limits used to bound one interpreter execution. */
+    struct InterpreterOptions final
+    {
+        /** @brief Maximum number of nested bytecode/native calls. */
+        std::size_t maximumCallDepth = 256;
+        /** @brief Maximum number of executed bytecode instructions; zero is unlimited. */
+        std::uint64_t instructionLimit = 10'000'000;
+    };
+
+    /** @brief Values returned by a successful chunk execution. */
+    struct ExecutionResult final
+    {
+        std::vector<runtime::Value> values;
+        std::optional<RuntimeError> error;
+
+        /** @brief Returns true when execution completed without a runtime error. */
+        [[nodiscard]] bool succeeded() const noexcept;
+    };
+
+    /**
+     * @brief Executes Lunara's own register-based bytecode.
+     *
+     * This is a single-threaded, recursive-call interpreter. It executes the
+     * bytecode IR emitted by the compiler; it does not load official Lua binary
+     * chunks. The supplied chunk selects language semantics through its
+     * LuaVersion field.
+     *
+     * The initial runtime implements primitive values, raw tables, closures,
+     * upvalues, native callbacks and the core instruction set. General Lua
+     * metamethods and the standard library are not included in this stage.
+     */
+    class BytecodeInterpreter final
+    {
+    public:
+        /** @brief Constructs an interpreter with execution limits. */
+        explicit BytecodeInterpreter(InterpreterOptions options = {});
+
+        /**
+         * @brief Executes a bytecode chunk's main function.
+         * @param chunk Structurally verified bytecode chunk.
+         * @param arguments Optional arguments passed to the main function.
+         * @return Returned values or a runtime error.
+         */
+        [[nodiscard]] ExecutionResult execute(
+            const compiler::BytecodeChunk& chunk,
+            std::span<const runtime::Value> arguments = {});
+
+        /** @brief Registers or replaces a global host function. */
+        void registerNative(std::string name, runtime::NativeCallback callback);
+
+        /** @brief Gets the persistent global environment table. */
+        [[nodiscard]] runtime::TablePtr globalEnvironment() const noexcept;
+
+        /** @brief Reads a global value from the persistent environment. */
+        [[nodiscard]] runtime::Value getGlobal(const std::string& name) const;
+
+        /** @brief Writes a global value into the persistent environment. */
+        [[nodiscard]] bool setGlobal(const std::string& name, runtime::Value value);
+
+    private:
+        struct State;
+        InterpreterOptions options_;
+        runtime::TablePtr globals_;
+        std::uint64_t remainingInstructions_ = 0;
+        std::size_t currentCallDepth_ = 0;
+        std::vector<std::string> callStack_;
+
+        [[nodiscard]] std::vector<runtime::Value> invoke(
+            const runtime::Value& callable,
+            const std::vector<runtime::Value>& arguments,
+            compiler::SourceLocation location);
+
+        [[nodiscard]] std::vector<runtime::Value> executeClosure(
+            const runtime::ClosurePtr& closure,
+            const std::vector<runtime::Value>& arguments,
+            compiler::SourceLocation callLocation,
+            bool mainChunk = false);
+    };
+}

@@ -229,7 +229,7 @@ fixed-target multi-result assignment/declaration; `if`, `while`, `repeat`, `do`,
 uses register 0 on Lua 5.2+. Function parameters begin at register 0; implicit
 method `self` is parameter 0.
 
-**Known Stage 6 limitations (do not describe it as a complete Lua compiler):**
+**Known Stage 6 limitations (historical; see Stage 7 below for the implemented fixes):**
 
 - Numeric and generic `for` lowering is not implemented.
 - Lua 5.0 implicit vararg `arg` table and Lua 5.5 named vararg tables are not lowered.
@@ -252,19 +252,12 @@ AddressSanitizer and UndefinedBehaviorSanitizer. These tests have **not** been
 run with the user's real Catch2 v3 installation, Windows/MSVC, or Premake
 workspace. Do not claim that they have.
 
-Stage 6 has been delivered as a package; integration into the user's actual
-repository has not been confirmed. The user currently has a `lunara-compiler`
-Premake project using a broad header/source glob and Visual Studio virtual
-folders. Their preferred filter split is separate `Include` and `Source`
-filters, with public headers flattened into `Include` rather than nested under
-`Include/compiler`.
+Stage 6 was delivered as an incremental package; integration into the user's actual repository was not confirmed at that point. Stage 7 below supersedes the listed lowering limitations. The user has a `lunara-compiler` Premake project using a broad header/source glob and Visual Studio virtual folders. Their preferred filter split is separate `Include` and `Source` filters, with public headers flattened into `Include` rather than nested under `Include/compiler`.
 
-Next development milestone: complete the missing Stage 6 lowering semantics
-before starting the interpreter. Priorities include numeric and generic `for`,
-full multiple-result handling, Lua 5.0 and 5.5 vararg models, close-edge handling
-for `goto`/`break`/scope exit, and stronger opcode-specific bytecode validation.
-Only after those are integrated and validated should the bytecode interpreter
-be implemented.
+Historical Stage 6 next-step note (superseded by Stage 7): complete the missing
+lowering semantics before starting the interpreter. Stage 7 below documents the
+subsequent completion of the planned lowering work. Do not treat this historical
+note as the current next action.
 
 ### Development/testing expectations
 
@@ -384,10 +377,140 @@ be implemented.
 
 ## Suggested next action
 
-Integrate Stage 6 into the actual repository. Add `bytecode_compiler.cpp` and
-its Catch2 test to Premake, merge the updated Stage 4 semantic analyzer files
-(or at least the new `SemanticSymbol::environmentSymbolId` field and its
-population for globals), and run the real `lunara-tests` target with Catch2 v3
-on the user's Windows/Premake toolchain. Check instruction operand conventions
-against the intended interpreter contract. Then finish the missing Stage 6
-lowering cases and bytecode validation before beginning VM execution work.
+Integrate Stage 8 into the actual repository. Add `runtime/value.hpp` and
+`src/runtime/value.cpp` to `lunara-runtime`; add `vm/interpreter.hpp`,
+`src/vm/interpreter.cpp` and the `lunara-vm` Premake project; include `src/vm`
+after runtime and compiler in the root workspace; and add
+`tests/vm/interpreter_tests.cpp` to `lunara-tests`. Keep the Stage 7 bytecode
+IR/verifier and Stage 4 `SemanticSymbol::environmentSymbolId` update. Build
+with the real Catch2 v3, Premake and Windows/MSVC setup. The interpreter package
+is an incremental delivery; integration in the user's working repository has
+not yet been confirmed.
+
+### Bytecode lowering completion and validation — Stage 7
+
+A Stage 7 incremental package has been generated as
+`lunara-bytecode-compiler-stage7.zip`. It updates:
+
+- `include/compiler/bytecode.hpp`
+- `src/compiler/bytecode.cpp`
+- `src/compiler/bytecode_compiler.cpp`
+- `tests/compiler/bytecode_compiler_tests.cpp`
+- `docs/bytecode-instruction-contract.md`
+
+Stage 7 addresses the known Stage 6 lowering gaps:
+
+- Numeric `for` loop lowering via `NumericForPrepare` and `NumericForLoop`.
+- Generic `for` loop lowering via `GenericForCall` and `GenericForLoop`.
+  Lua 5.4+ uses the fourth control value as the to-be-closed value.
+- Multi-result expansion in final call arguments and the final array field of
+  table constructors.
+- Fixed-result adjustment for multiple assignment, local/global declaration
+  initializers and generic-for initializer lists.
+- Open multi-result return ranges after preceding fixed return values.
+- Lua 5.0 implicit vararg `arg` table construction and Lua 5.5 named vararg
+  table construction.
+- Cleanup trampolines for gotos that leave captured or to-be-closed locals,
+  including backward gotos over declarations within the same block.
+- Prevents tail-call lowering while a to-be-closed local is active.
+
+New or formalized bytecode instructions include `MoveRange`, `VarargCount`,
+and `Close`. `NumericForLoop` closes a captured loop variable before replacing
+it for the next iteration. `GenericForCall` closes captured iteration-result
+variables before writing the next result set. `Close` closes captured upvalues
+and to-be-closed values beginning at a register threshold. Full instruction
+semantics and register/top conventions are documented in
+`docs/bytecode-instruction-contract.md`.
+
+The Stage 7 verifier checks operand references, jump ranges, and the principal
+schemas for open ranges, calls, numeric/generic loops, `SetList`, and
+version-specific `ToBeClosed`. It is still a structural verifier, not a full
+data-flow verifier: it does not prove initialized-register use, runtime types,
+open-top consistency over all control-flow edges, or Lua semantic correctness.
+
+Validation in the generation environment: all 28 Stage 7 compiler tests passed
+with GCC and Clang in C++20 mode using `-Wall -Wextra -Wpedantic -Werror`;
+all 28 also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer.
+Tests used a local Catch2-compatible shim, not the user's actual Catch2 v3
+installation. They have not been run with the user's Windows/MSVC/Premake
+workspace. The package is incremental and its integration into the actual
+Lunara repository has not yet been confirmed.
+
+At the time Stage 7 was delivered it produced bytecode IR only. Stage 8 below
+records the subsequent initial interpreter implementation; this paragraph is
+kept as historical context. The compiler tests assert bytecode structure and
+lowering, not runtime execution results.
+
+### Bytecode interpreter — Stage 8
+
+A Stage 8 incremental package has been generated as
+`lunara-interpreter-stage8.zip`. It introduces:
+
+- `include/runtime/value.hpp` and `src/runtime/value.cpp`: tagged runtime
+  values, primitive values, byte strings, hash-backed tables, canonical numeric
+  keys, closure/native function handles, equality and truthiness helpers.
+- `include/vm/interpreter.hpp` and `src/vm/interpreter.cpp`: the
+  `lunara::vm::BytecodeInterpreter` API and execution engine.
+- `src/vm/premake5.lua`: a proposed `lunara-vm` static-library project that
+  links `lunara-runtime` and `lunara-compiler`.
+- `tests/vm/interpreter_tests.cpp`: execution tests.
+- `docs/vm-execution-model.md` and the copied Stage 7
+  `docs/bytecode-instruction-contract.md`.
+
+Implemented execution paths include constants and registers, raw tables,
+legacy 5.0–5.1 global opcodes, the 5.2+ initial `_ENV` register convention,
+arithmetic/comparison/truthiness/jumps, calls and returns, varargs and open
+results, closures/upvalues, numeric and generic loops, `SetList`, structural
+bytecode verification, instruction/call-depth limits, source-located errors,
+and the initial table `__close` path for `ToBeClosed`/`Close`.
+
+The runtime representation uses floating-point numbers for Lua 5.0–5.2 and
+separates signed 64-bit integer and floating-point values for Lua 5.3+. This is
+an initial numeric model, not yet exhaustive Lua numeric conformance. Strings
+are byte strings. Tables support raw access only; the general metamethod system
+and standard libraries are not implemented. Host functions can be added with
+`registerNative()`. The VM is single-threaded. Tables/closures use shared
+ownership and reference cycles are not collected yet. Coroutines/threads,
+userdata and official Lua binary chunk loading are not implemented in Stage 8.
+The current `__close` error argument is a message string rather than a full
+Lua error object; full error chaining/unwinding semantics still need work.
+Recursive `execute()` on the same interpreter instance from one of its native
+callbacks is unsupported for now.
+
+Validation in the generation environment: all 26 Stage 8 tests passed with
+GCC 14.2 and Clang 17 in C++20 mode using `-Wall -Wextra -Wpedantic -Werror`;
+all 26 also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer.
+Tests used a local Catch2-compatible shim, not the user's actual Catch2 v3.
+They have not been run with the user's Windows/MSVC/Premake workspace. The
+package is incremental and integration in the actual Lunara repository is not
+confirmed.
+
+## Current development sequence and deferred work
+
+**Current next milestone: Stage 9 — Runtime conformance and memory management.**
+Priorities include general metamethod dispatch (`__index`, `__newindex`,
+operators, comparisons, `__call`, `__len`, and concatenation), complete
+version-specific numeric/coercion semantics, exact error-object and `__close`
+error propagation, runtime standard libraries, and a tracing garbage collector
+that can reclaim table/closure reference cycles. Continue testing against Lua
+5.0 through the latest supported language version and its reference manuals.
+
+**Explicitly deferred: JIT/AsmJit.** AsmJit is already present as the
+`external/asmjit` Git submodule (SHA-1 to match the upstream repository), but
+its JIT integration must be implemented later as a separate milestone. Do not
+mix AsmJit API integration into the bytecode compiler or initial interpreter
+work. The bytecode IR should remain usable by the interpreter first, then by a
+later JIT backend.
+
+**Explicitly deferred: multithreading.** Multithreading/concurrent execution
+must also be designed and implemented later as its own runtime milestone,
+after the basic state, memory, VM and execution semantics are stable. Do not
+introduce thread scheduling, parallel execution, locks, atomics or concurrency
+requirements into the current interpreter/runtime stages unless specifically
+requested. Lua's own coroutine semantics are a separate language/runtime
+feature from host-level multithreaded execution and should not be conflated.
+
+AOT, debugger, bundler and CLI integration are further downstream milestones.
+Continue using incremental packages, Doxygen comments for public APIs, and
+Catch2 tests. Be explicit about validation against local shims versus the real
+user Premake/Catch2/Visual Studio build.
