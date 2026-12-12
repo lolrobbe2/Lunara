@@ -100,23 +100,26 @@ namespace lunara::compiler
      */
     struct SemanticResult final
     {
-        BlockPtr chunk;
-        std::shared_ptr<const std::string> source;
-        std::vector<ParseDiagnostic> parseDiagnostics;
         std::vector<SemanticDiagnostic> diagnostics;
-        std::vector<SemanticSymbol> symbols;
-        std::vector<NameResolution> nameResolutions;
+        std::vector<SemanticSymbol>     symbols;
+        std::vector<NameResolution>     nameResolutions;
+        std::vector<ParseDiagnostic>    parseDiagnostics;
 
-        /** @brief Checks whether parsing and semantic analysis both succeeded. */
+        // Lifetime dependencies: AST -> arena and source.
+        std::shared_ptr<const std::string>                   source;
+        std::shared_ptr<std::pmr::monotonic_buffer_resource> astStorage;
+        BlockPtr                                             chunk;
+
+        SemanticResult() = default;
+
+        SemanticResult(const SemanticResult&)            = delete;
+        SemanticResult& operator=(const SemanticResult&) = delete;
+
+        SemanticResult(SemanticResult&&) noexcept            = default;
+        SemanticResult& operator=(SemanticResult&&) noexcept = default;
         [[nodiscard]] bool succeeded() const noexcept
         {
-            return parseDiagnostics.empty() && diagnostics.empty() && chunk != nullptr;
-        }
-
-        /** @brief Allows a SemanticResult to be used directly in a boolean condition. */
-        explicit operator bool() const noexcept
-        {
-            return succeeded();
+            return diagnostics.empty() && parseDiagnostics.empty();
         }
     };
 
@@ -132,29 +135,15 @@ namespace lunara::compiler
     class SemanticAnalyzer final
     {
     public:
-        /**
-         * @brief Constructs an analyzer for the requested Lua language version.
-         * @param version Lua language version whose semantic rules are applied.
-         */
         explicit SemanticAnalyzer(runtime::LuaVersion version);
-
-        /** @brief Releases the analyzer implementation state. */
         ~SemanticAnalyzer();
 
-        SemanticAnalyzer(const SemanticAnalyzer&) = delete;
-        SemanticAnalyzer& operator=(const SemanticAnalyzer&) = delete;
-
-        /**
-         * @brief Analyzes a parsed chunk and resolves its variable references.
-         * @param parsed Result returned by Parser::parse().
-         * @return The original AST, retained source, symbol table, bindings,
-         *         parser diagnostics, and semantic diagnostics.
-         */
-        [[nodiscard]] SemanticResult analyze(const ParseResult& parsed);
+        [[nodiscard]] SemanticResult analyze(ParseResult&& parsed);
 
     private:
         struct Implementation;
-        runtime::LuaVersion version_;
+
+        runtime::LuaVersion             version_;
         std::unique_ptr<Implementation> implementation_;
     };
 }

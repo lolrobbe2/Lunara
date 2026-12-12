@@ -7,6 +7,19 @@
 
 namespace lunara::compiler {
 namespace {
+
+
+template <typename T, typename... Args>
+std::unique_ptr<T, AstDeleter<T>> makeAstNode(std::pmr::monotonic_buffer_resource& resource,
+                                              Args&&... args)
+{
+    void* memory = resource.allocate(sizeof(T), alignof(T));
+
+    T* object = ::new (memory) T{std::forward<Args>(args)...};
+
+    return std::unique_ptr<T, AstDeleter<T>>(object);
+}
+
 template <typename T>
 bool holds(const ExpressionPtr& expression) noexcept
 {
@@ -25,7 +38,7 @@ bool isTerminatorKeyword(const Token& token) noexcept
 } // namespace
 
 Parser::Parser(std::string_view source, runtime::LuaVersion version)
-    : source_(std::make_shared<std::string>(source)), version_(version)
+    : source_(std::make_shared<const std::string>(source)), version_(version)
 {
     Lexer lexer(*source_, version_);
     tokens_ = lexer.tokenize();
@@ -33,6 +46,9 @@ Parser::Parser(std::string_view source, runtime::LuaVersion version)
 
 ParseResult Parser::parse()
 {
+    // Each parse gets its own arena.
+    astResource_ = std::make_shared<std::pmr::monotonic_buffer_resource>();
+
     current_ = 0;
     diagnostics_.clear();
 
@@ -40,11 +56,12 @@ ParseResult Parser::parse()
 
     while (!atEnd()) {
         const Token token = advance();
+
         report(ParseError::UnexpectedToken, token, "Unexpected token after the end of the chunk.",
                token.error);
     }
 
-    return {std::move(chunk), diagnostics_, source_};
+    return ParseResult{std::move(chunk), std::move(diagnostics_), source_, astResource_};
 }
 
 const Token& Parser::peek(std::size_t lookahead) const noexcept
@@ -69,11 +86,14 @@ bool Parser::atEnd() const noexcept
 
 Token Parser::advance() noexcept
 {
-    if (!atEnd()) {
-        ++current_;
+    const Token& token = peek();
+
+    if (token.kind == TokenKind::EndOfFile) {
+        return previous();
     }
 
-    return previous();
+    ++current_;
+    return token;
 }
 
 bool Parser::check(TokenKind kind) const noexcept
@@ -83,11 +103,16 @@ bool Parser::check(TokenKind kind) const noexcept
 
 bool Parser::match(TokenKind kind) noexcept
 {
-    if (!check(kind)) {
+    const Token& token = peek();
+
+    if (token.kind != kind) {
         return false;
     }
 
-    advance();
+    if (kind != TokenKind::EndOfFile) {
+        ++current_;
+    }
+
     return true;
 }
 
@@ -98,11 +123,13 @@ bool Parser::checkKeyword(std::string_view keyword) const noexcept
 
 bool Parser::matchKeyword(std::string_view keyword) noexcept
 {
-    if (!checkKeyword(keyword)) {
+    const Token& token = peek();
+
+    if (token.kind != TokenKind::Keyword || token.lexeme != keyword) {
         return false;
     }
 
-    advance();
+    ++current_;
     return true;
 }
 
@@ -164,7 +191,7 @@ void Parser::synchronizeStatement() noexcept
 
 BlockPtr Parser::parseBlock()
 {
-    auto block      = std::make_shared<Block>();
+    BlockPtr block  = makeAstNode<Block>(*astResource_);
     block->location = peek().location;
 
     while (!isBlockTerminator()) {
@@ -215,71 +242,128 @@ BlockPtr Parser::parseBlock()
     return block;
 }
 
+
 StatementPtr Parser::parseStatement()
 {
-    const SourceLocation start = peek().location;
+    const Token&         token = peek();
+    const SourceLocation start = token.location;
 
-    if (matchKeyword("if"))
-        return parseIfStatement(start);
-    if (matchKeyword("for"))
-        return parseForStatement(start);
-    if (matchKeyword("local"))
-        return parseLocalStatement(start);
-    if (matchKeyword("global"))
-        return parseGlobalStatement(start);
-    if (matchKeyword("function"))
-        return parseFunctionDeclaration(start);
-    if (matchKeyword("return"))
-        return parseReturnStatement(start);
-    if (matchKeyword("break"))
-        return parseBreakStatement(start);
-    if (matchKeyword("goto"))
-        return parseGotoStatement(start);
-    if (match(TokenKind::DoubleColon))
+    if (token.kind == TokenKind::Keyword) {
+        const std::string_view keyword = token.lexeme;
+
+        if (keyword == "if") {
+            ++current_;
+            return parseIfStatement(start);
+        }
+
+        if (keyword == "for") {
+            ++current_;
+            return parseForStatement(start);
+        }
+
+        if (keyword == "local") {
+            ++current_;
+            return parseLocalStatement(start);
+        }
+
+        if (keyword == "global") {
+            ++current_;
+            return parseGlobalStatement(start);
+        }
+
+        if (keyword == "function") {
+            ++current_;
+            return parseFunctionDeclaration(start);
+        }
+
+        if (keyword == "return") {
+            ++current_;
+            return parseReturnStatement(start);
+        }
+
+        if (keyword == "break") {
+            ++current_;
+            return parseBreakStatement(start);
+        }
+
+        if (keyword == "goto") {
+            ++current_;
+            return parseGotoStatement(start);
+        }
+
+        if (keyword == "do") {
+            ++current_;
+
+            BlockPtr body = parseBlock();
+
+            const Token endToken = peek();
+
+            if (!matchKeyword("end")) {
+                report(ParseError::ExpectedToken, endToken,
+                       "Expected 'end' to close the do block.");
+            }
+
+            return makeStatement(start, DoStatement{std::move(body)});
+        }
+
+        if (keyword == "while") {
+            ++current_;
+
+            ExpressionPtr condition = parseExpression();
+
+            const Token doToken = peek();
+
+            if (!matchKeyword("do")) {
+                report(ParseError::ExpectedToken, doToken,
+                       "Expected 'do' after the while condition.");
+            }
+
+            BlockPtr body = parseBlock();
+
+            const Token endToken = peek();
+
+            if (!matchKeyword("end")) {
+                report(ParseError::ExpectedToken, endToken,
+                       "Expected 'end' to close the while loop.");
+            }
+
+            return makeStatement(start, WhileStatement{std::move(condition), std::move(body)});
+        }
+
+        if (keyword == "repeat") {
+            ++current_;
+
+            BlockPtr body = parseBlock();
+
+            const Token untilToken = peek();
+
+            if (!matchKeyword("until")) {
+                report(ParseError::ExpectedToken, untilToken,
+                       "Expected 'until' after the repeat block.");
+            }
+
+            ExpressionPtr condition = parseExpression();
+
+            return makeStatement(start, RepeatStatement{std::move(body), std::move(condition)});
+        }
+    }
+
+    if (token.kind == TokenKind::DoubleColon) {
+        ++current_;
         return parseLabelStatement(start);
-
-    if (matchKeyword("do")) {
-        BlockPtr    body     = parseBlock();
-        const Token endToken = peek();
-        if (!matchKeyword("end")) {
-            report(ParseError::ExpectedToken, endToken, "Expected 'end' to close the do block.");
-        }
-        return makeStatement(start, DoStatement{std::move(body)});
     }
 
-    if (matchKeyword("while")) {
-        ExpressionPtr condition = parseExpression();
-        const Token   doToken   = peek();
-        if (!matchKeyword("do")) {
-            report(ParseError::ExpectedToken, doToken, "Expected 'do' after the while condition.");
-        }
-        BlockPtr    body     = parseBlock();
-        const Token endToken = peek();
-        if (!matchKeyword("end")) {
-            report(ParseError::ExpectedToken, endToken, "Expected 'end' to close the while loop.");
-        }
-        return makeStatement(start, WhileStatement{std::move(condition), std::move(body)});
-    }
-
-    if (matchKeyword("repeat")) {
-        BlockPtr    body       = parseBlock();
-        const Token untilToken = peek();
-        if (!matchKeyword("until")) {
-            report(ParseError::ExpectedToken, untilToken,
-                   "Expected 'until' after the repeat block.");
-        }
-        ExpressionPtr condition = parseExpression();
-        return makeStatement(start, RepeatStatement{std::move(body), std::move(condition)});
-    }
-
-    if (peek().kind == TokenKind::Identifier || check(TokenKind::LeftParen)) {
+    if (token.kind == TokenKind::Identifier || token.kind == TokenKind::LeftParen) {
         return parsePrefixStatement(start);
     }
 
     const Token unexpected = advance();
+
     report(ParseError::InvalidStatement, unexpected, "Expected a Lua statement.", unexpected.error);
+
     return makeStatement(start, InvalidStatement{});
 }
+
 
 StatementPtr Parser::parseIfStatement(SourceLocation start)
 {
@@ -922,11 +1006,11 @@ bool Parser::isCallExpression(const ExpressionPtr& expression) const noexcept
 
 ExpressionPtr Parser::makeExpression(SourceLocation location, Expression::Node node)
 {
-    return std::make_shared<Expression>(Expression{location, std::move(node)});
+    return makeAstNode<Expression>(*astResource_, location, std::move(node));
 }
 
 StatementPtr Parser::makeStatement(SourceLocation location, Statement::Node node)
 {
-    return std::make_shared<Statement>(Statement{location, std::move(node)});
+    return makeAstNode<Statement>(*astResource_, location, std::move(node));
 }
 } // namespace lunara::compiler

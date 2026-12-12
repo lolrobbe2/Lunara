@@ -82,10 +82,16 @@ namespace lunara::compiler
 
         void reset()
         {
+            result.chunk.reset();
+            result.astStorage.reset();
+            result.source.reset();
+
             result = {};
+
             scopes.clear();
             functions.clear();
             implicitGlobalSymbols.clear();
+
             nextImplicitPolicyId = 1;
         }
 
@@ -896,45 +902,51 @@ namespace lunara::compiler
             }, expression->node);
         }
 
-        SemanticResult run(const ParseResult& parsed)
+        SemanticResult run(ParseResult&& parsed)
         {
             reset();
-            result.chunk = parsed.chunk;
-            result.source = parsed.source;
-            result.parseDiagnostics = parsed.diagnostics;
 
-            if (!parsed.chunk)
-            {
-                return result;
+            // Transfer the arena and source before transferring the AST.
+            result.source     = std::move(parsed.source);
+            result.astStorage = std::move(parsed.astStorage);
+
+            // Transfer exclusive AST ownership.
+            result.chunk = std::move(parsed.chunk);
+
+            // Transfer parser diagnostics.
+            result.parseDiagnostics = std::move(parsed.diagnostics);
+
+            if (!result.chunk) {
+                return std::move(result);
             }
 
             functions.emplace_back();
-            // A main chunk is vararg in Lua 5.1 and later. Lua 5.0 uses its
-            // legacy vararg convention and does not expose a bare ... expression.
+
+            // A main chunk is vararg in Lua 5.1 and later.
             functions.back().isVararg = atLeast(runtime::LuaVersion::Lua51);
 
-            // Lua 5.2+ compiles every chunk with an implicit external local
-            // `_ENV`. Nested functions capture this binding unless shadowed.
+            // Lua 5.2+ compiles every chunk with an implicit external local `_ENV`.
             pushScope(false);
-            if (atLeast(runtime::LuaVersion::Lua52))
-            {
-                const Token environmentToken{
-                    TokenKind::Identifier,
-                    "_ENV",
-                    parsed.chunk->location,
-                    LexError::None
-                };
-                const std::size_t environmentId = declareLocal(
-                    environmentToken, SymbolKind::Environment);
+
+            if (atLeast(runtime::LuaVersion::Lua52)) {
+                const Token environmentToken{TokenKind::Identifier, "_ENV", result.chunk->location,
+                                             LexError::None};
+
+                const std::size_t environmentId =
+                    declareLocal(environmentToken, SymbolKind::Environment);
+
                 result.symbols[environmentId].isImplicit = true;
             }
 
-            analyzeBlock(parsed.chunk);
+            analyzeBlock(result.chunk);
             resolveLabels(functions.back());
+
             popScope();
+
             functions.clear();
             scopes.clear();
-            return result;
+
+            return std::move(result);
         }
     };
 
@@ -945,9 +957,10 @@ namespace lunara::compiler
 
     SemanticAnalyzer::~SemanticAnalyzer() = default;
 
-    SemanticResult SemanticAnalyzer::analyze(const ParseResult& parsed)
+    SemanticResult SemanticAnalyzer::analyze(ParseResult&& parsed)
     {
         implementation_->version = version_;
-        return implementation_->run(parsed);
+
+        return implementation_->run(std::move(parsed));
     }
 }

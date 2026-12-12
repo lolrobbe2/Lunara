@@ -12,9 +12,15 @@ struct Expression;
 struct Statement;
 struct Block;
 
-using ExpressionPtr = std::shared_ptr<Expression>;
-using StatementPtr  = std::shared_ptr<Statement>;
-using BlockPtr      = std::shared_ptr<Block>;
+template <typename T>
+struct AstDeleter final
+{
+    void operator()(T* pointer) const noexcept;
+};
+
+using ExpressionPtr = std::unique_ptr<Expression, AstDeleter<Expression>>;
+using StatementPtr  = std::unique_ptr<Statement, AstDeleter<Statement>>;
+using BlockPtr      = std::unique_ptr<Block, AstDeleter<Block>>;
 
 /** @brief Represents the Lua nil literal. */
 struct NilLiteral final
@@ -322,4 +328,11 @@ struct Block final
     SourceLocation            location;
     std::vector<StatementPtr> statements;
 };
+template <typename T>
+void AstDeleter<T>::operator()(T* pointer) const noexcept
+{
+    if (pointer != nullptr) {
+        pointer->~T();
+    }
+}
 } // namespace lunara::compiler

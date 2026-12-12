@@ -8,6 +8,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <limits>
+#include <memory_resource>
+#include <new>
 
 namespace lunara::compiler {
 /** @brief Identifies a syntax error reported during parsing. */
@@ -44,13 +47,56 @@ struct ParseResult final
     std::vector<ParseDiagnostic>       diagnostics;
     std::shared_ptr<const std::string> source;
 
-    /** @brief Checks whether parsing completed without diagnostics. */
+    // Keeps AST allocations alive until the AST is destroyed.
+    std::shared_ptr<std::pmr::monotonic_buffer_resource> astStorage;
+
+    ParseResult() = default;
+
+    ParseResult(BlockPtr parsedChunk, std::vector<ParseDiagnostic> parsedDiagnostics,
+                std::shared_ptr<const std::string>                   parsedSource,
+                std::shared_ptr<std::pmr::monotonic_buffer_resource> storage)
+        : chunk(std::move(parsedChunk))
+        , diagnostics(std::move(parsedDiagnostics))
+        , source(std::move(parsedSource))
+        , astStorage(std::move(storage))
+    {
+    }
+
+    ParseResult(const ParseResult&)            = delete;
+    ParseResult& operator=(const ParseResult&) = delete;
+
+    ParseResult(ParseResult&& other) noexcept
+        : chunk(std::move(other.chunk))
+        , diagnostics(std::move(other.diagnostics))
+        , source(std::move(other.source))
+        , astStorage(std::move(other.astStorage))
+    {
+    }
+
+    ParseResult& operator=(ParseResult&& other) noexcept
+    {
+        if (this != &other) {
+            // Destroy the previous AST before replacing its arena.
+            chunk       = std::move(other.chunk);
+            diagnostics = std::move(other.diagnostics);
+            source      = std::move(other.source);
+            astStorage  = std::move(other.astStorage);
+        }
+
+        return *this;
+    }
+
+    ~ParseResult()
+    {
+        // Child nodes must be destroyed before the arena.
+        chunk.reset();
+    }
+
     [[nodiscard]] bool succeeded() const noexcept
     {
         return diagnostics.empty();
     }
 
-    /** @brief Allows a ParseResult to be used directly in a boolean condition. */
     explicit operator bool() const noexcept
     {
         return succeeded();
@@ -80,8 +126,11 @@ public:
     [[nodiscard]] ParseResult parse();
 
 private:
-    std::shared_ptr<std::string> source_;
-    runtime::LuaVersion          version_;
+    std::shared_ptr<const std::string> source_;
+    runtime::LuaVersion                 version_;
+
+    std::shared_ptr<std::pmr::monotonic_buffer_resource> astResource_;
+
     std::vector<Token>           tokens_;
     std::size_t                  current_ = 0;
     std::vector<ParseDiagnostic> diagnostics_;
@@ -134,7 +183,7 @@ private:
     bool isAssignable(const ExpressionPtr& expression) const noexcept;
     bool isCallExpression(const ExpressionPtr& expression) const noexcept;
 
-    static ExpressionPtr makeExpression(SourceLocation location, Expression::Node node);
-    static StatementPtr  makeStatement(SourceLocation location, Statement::Node node);
+    ExpressionPtr makeExpression(SourceLocation location, Expression::Node node);
+    StatementPtr  makeStatement(SourceLocation location, Statement::Node node);
 };
 } // namespace lunara::compiler

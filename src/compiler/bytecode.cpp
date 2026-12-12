@@ -144,289 +144,323 @@ namespace lunara::compiler
             return std::get_if<ImmediateOperand>(&operand.value);
         }
 
-        void verifyInstructionContract(
-            const FunctionPrototype& function,
-            const Instruction& instruction,
-            std::vector<BytecodeDiagnostic>& diagnostics)
+        void verifyInstructionContract(const FunctionPrototype&         function,
+                                       const Instruction&               instruction,
+                                       std::vector<BytecodeDiagnostic>& diagnostics)
         {
-            const auto requireARegister = [&]()
-            {
-                requireOperandType(isRegister(instruction.a), function, instruction,
-                    "operand A", "a register", diagnostics);
+            const auto requireARegister = [&]() {
+                requireOperandType(isRegister(instruction.a), function, instruction, "operand A",
+                                   "a register", diagnostics);
             };
-            const auto requireBRegister = [&]()
-            {
-                requireOperandType(isRegister(instruction.b), function, instruction,
-                    "operand B", "a register", diagnostics);
+
+            const auto requireBRegister = [&]() {
+                requireOperandType(isRegister(instruction.b), function, instruction, "operand B",
+                                   "a register", diagnostics);
             };
-            const auto requireCRegister = [&]()
-            {
-                requireOperandType(isRegister(instruction.c), function, instruction,
-                    "operand C", "a register", diagnostics);
+
+            const auto requireCRegister = [&]() {
+                requireOperandType(isRegister(instruction.c), function, instruction, "operand C",
+                                   "a register", diagnostics);
             };
-            const auto requireImmediate = [&](const Operand& operand, const char* name)
-            {
-                requireOperandType(isImmediate(operand), function, instruction,
-                    name, "an immediate integer", diagnostics);
+
+            const auto requireImmediate = [&](const Operand& operand,
+                                              const char*    name) -> const ImmediateOperand* {
+                requireOperandType(isImmediate(operand), function, instruction, name,
+                                   "an immediate integer", diagnostics);
+
+                return asImmediate(operand);
             };
-            const auto requireEmpty = [&](const Operand& operand, const char* name)
-            {
-                requireOperandType(operand.empty(), function, instruction,
-                    name, "unused", diagnostics);
+
+            const auto requireEmpty = [&](const Operand& operand, const char* name) {
+                requireOperandType(operand.empty(), function, instruction, name, "unused",
+                                   diagnostics);
             };
-            const auto requireOpenCountOrNonNegative = [&](const Operand& operand, const char* name)
-            {
-                requireImmediate(operand, name);
-                const ImmediateOperand* value = asImmediate(operand);
-                if (value != nullptr && value->value < -1)
-                {
-                    diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                        instruction.location, function.debugName,
-                        std::string(name) + " must be -1 (open) or non-negative." });
+
+            const auto requireOpenCountOrNonNegative =
+                [&](const Operand& operand, const char* name) -> const ImmediateOperand* {
+                const ImmediateOperand* value = requireImmediate(operand, name);
+
+                if (value != nullptr && value->value < -1) {
+                    diagnostics.push_back(
+                        {BytecodeError::InvalidOperandValue, instruction.location,
+                         function.debugName,
+                         std::string(name) + " must be -1 (open) or non-negative."});
                 }
+
+                return value;
             };
-            const auto verifyRegisterRange = [&](const Operand& baseOperand,
-                std::int64_t count, const char* description)
-            {
+
+            const auto verifyRegisterRange = [&](const Operand& baseOperand, std::int64_t count,
+                                                 const char* description) {
                 const RegisterOperand* base = std::get_if<RegisterOperand>(&baseOperand.value);
-                if (base != nullptr && count > 0
-                    && static_cast<std::uint64_t>(base->index)
-                        + static_cast<std::uint64_t>(count) > function.maxRegisterCount)
-                {
-                    diagnostics.push_back({ BytecodeError::InvalidRegister,
-                        instruction.location, function.debugName,
-                        std::string(description) + " exceeds the function register frame." });
+
+                if (base != nullptr && count > 0 &&
+                    static_cast<std::uint64_t>(base->index) + static_cast<std::uint64_t>(count) >
+                        function.maxRegisterCount) {
+                    diagnostics.push_back(
+                        {BytecodeError::InvalidRegister, instruction.location, function.debugName,
+                         std::string(description) + " exceeds the function register frame."});
                 }
             };
 
-            switch (instruction.opcode)
-            {
+            switch (instruction.opcode) {
             case Opcode::MoveRange:
                 requireARegister();
                 requireBRegister();
-                requireOpenCountOrNonNegative(instruction.c, "operand C");
-                if (const ImmediateOperand* count = asImmediate(instruction.c))
-                {
-                    verifyRegisterRange(instruction.a, count->value, "MOVE_RANGE destination range");
+
+                if (const ImmediateOperand* count =
+                        requireOpenCountOrNonNegative(instruction.c, "operand C")) {
+                    verifyRegisterRange(instruction.a, count->value,
+                                        "MOVE_RANGE destination range");
+
                     verifyRegisterRange(instruction.b, count->value, "MOVE_RANGE source range");
                 }
                 break;
+
             case Opcode::VarargCount:
                 requireARegister();
                 requireEmpty(instruction.b, "operand B");
                 requireEmpty(instruction.c, "operand C");
-                if (!function.isVararg)
-                {
-                    diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                        instruction.location, function.debugName,
-                        "VARARG_COUNT is only valid inside a variadic function." });
+
+                if (!function.isVararg) {
+                    diagnostics.push_back(
+                        {BytecodeError::InvalidOperandValue, instruction.location,
+                         function.debugName,
+                         "VARARG_COUNT is only valid inside a variadic function."});
                 }
                 break;
+
             case Opcode::Close:
             case Opcode::CloseUpvalues:
                 requireARegister();
                 requireEmpty(instruction.b, "operand B");
                 requireEmpty(instruction.c, "operand C");
                 break;
+
             case Opcode::ToBeClosed:
                 requireARegister();
                 requireEmpty(instruction.b, "operand B");
                 requireEmpty(instruction.c, "operand C");
-                if (!runtime::isAtLeast(function.languageVersion, runtime::LuaVersion::Lua54))
-                {
-                    diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                        instruction.location, function.debugName,
-                        "TO_BE_CLOSED requires Lua 5.4 or later." });
+
+                if (!runtime::isAtLeast(function.languageVersion, runtime::LuaVersion::Lua54)) {
+                    diagnostics.push_back({BytecodeError::InvalidOperandValue, instruction.location,
+                                           function.debugName,
+                                           "TO_BE_CLOSED requires Lua 5.4 or later."});
                 }
                 break;
+
             case Opcode::NumericForPrepare:
             case Opcode::NumericForLoop:
                 requireARegister();
                 requireBRegister();
                 requireEmpty(instruction.c, "operand C");
-                if (const RegisterOperand* base = std::get_if<RegisterOperand>(&instruction.a.value))
-                {
-                    if (static_cast<std::uint64_t>(base->index) + 3U >= function.maxRegisterCount)
-                    {
-                        diagnostics.push_back({ BytecodeError::InvalidRegister,
-                            instruction.location, function.debugName,
-                            "numeric-for control window requires four consecutive registers." });
+
+                if (const RegisterOperand* base =
+                        std::get_if<RegisterOperand>(&instruction.a.value)) {
+                    if (static_cast<std::uint64_t>(base->index) + 3U >= function.maxRegisterCount) {
+                        diagnostics.push_back(
+                            {BytecodeError::InvalidRegister, instruction.location,
+                             function.debugName,
+                             "numeric-for control window requires four consecutive registers."});
                     }
                 }
                 break;
-            case Opcode::GenericForCall:
+
+            case Opcode::GenericForCall: {
                 requireARegister();
-                requireImmediate(instruction.b, "operand B");
+
+                const ImmediateOperand* count = requireImmediate(instruction.b, "operand B");
+
                 requireEmpty(instruction.c, "operand C");
-                if (const RegisterOperand* base = std::get_if<RegisterOperand>(&instruction.a.value))
-                {
-                    const ImmediateOperand* count = asImmediate(instruction.b);
-                    if (count != nullptr)
-                    {
-                        if (count->value <= 0)
-                        {
-                            diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                                instruction.location, function.debugName,
-                                "GENERIC_FOR_CALL requires at least one loop variable." });
-                        }
-                        else if (static_cast<std::uint64_t>(base->index) + 4U
-                            + static_cast<std::uint64_t>(count->value) > function.maxRegisterCount)
-                        {
-                            diagnostics.push_back({ BytecodeError::InvalidRegister,
-                                instruction.location, function.debugName,
-                                "generic-for control and result window exceeds the function register frame." });
+
+                if (const RegisterOperand* base =
+                        std::get_if<RegisterOperand>(&instruction.a.value)) {
+                    if (count != nullptr) {
+                        if (count->value <= 0) {
+                            diagnostics.push_back(
+                                {BytecodeError::InvalidOperandValue, instruction.location,
+                                 function.debugName,
+                                 "GENERIC_FOR_CALL requires at least one loop variable."});
+                        } else if (static_cast<std::uint64_t>(base->index) + 4U +
+                                       static_cast<std::uint64_t>(count->value) >
+                                   function.maxRegisterCount) {
+                            diagnostics.push_back({BytecodeError::InvalidRegister,
+                                                   instruction.location, function.debugName,
+                                                   "generic-for control and result window exceeds "
+                                                   "the function register frame."});
                         }
                     }
                 }
                 break;
+            }
+
             case Opcode::GenericForLoop:
                 requireARegister();
                 requireBRegister();
                 requireEmpty(instruction.c, "operand C");
-                if (const RegisterOperand* base = std::get_if<RegisterOperand>(&instruction.a.value))
-                {
-                    if (static_cast<std::uint64_t>(base->index) + 4U >= function.maxRegisterCount)
-                    {
-                        diagnostics.push_back({ BytecodeError::InvalidRegister,
-                            instruction.location, function.debugName,
-                            "generic-for result window requires at least one result register." });
+
+                if (const RegisterOperand* base =
+                        std::get_if<RegisterOperand>(&instruction.a.value)) {
+                    if (static_cast<std::uint64_t>(base->index) + 4U >= function.maxRegisterCount) {
+                        diagnostics.push_back(
+                            {BytecodeError::InvalidRegister, instruction.location,
+                             function.debugName,
+                             "generic-for result window requires at least one result register."});
                     }
                 }
                 break;
-            case Opcode::SetList:
+
+            case Opcode::SetList: {
                 requireARegister();
-                requireImmediate(instruction.b, "operand B");
+
+                const ImmediateOperand* firstIndex = requireImmediate(instruction.b, "operand B");
+
                 requireCRegister();
-                if (const ImmediateOperand* firstIndex = asImmediate(instruction.b))
-                {
-                    if (firstIndex->value < 1)
-                    {
-                        diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                            instruction.location, function.debugName,
-                            "SET_LIST destination indices start at one." });
-                    }
+
+                if (firstIndex != nullptr && firstIndex->value < 1) {
+                    diagnostics.push_back({BytecodeError::InvalidOperandValue, instruction.location,
+                                           function.debugName,
+                                           "SET_LIST destination indices start at one."});
                 }
                 break;
-            case Opcode::Call:
+            }
+
+            case Opcode::Call: {
                 requireARegister();
-                requireOpenCountOrNonNegative(instruction.b, "operand B");
-                requireOpenCountOrNonNegative(instruction.c, "operand C");
-                if (const ImmediateOperand* arguments = asImmediate(instruction.b))
-                {
+
+                const ImmediateOperand* arguments =
+                    requireOpenCountOrNonNegative(instruction.b, "operand B");
+
+                const ImmediateOperand* results =
+                    requireOpenCountOrNonNegative(instruction.c, "operand C");
+
+                if (arguments != nullptr) {
                     verifyRegisterRange(instruction.a, arguments->value + 1,
-                        "CALL function and argument window");
+                                        "CALL function and argument window");
                 }
-                if (const ImmediateOperand* results = asImmediate(instruction.c))
-                {
-                    verifyRegisterRange(instruction.a, results->value,
-                        "CALL result window");
+
+                if (results != nullptr) {
+                    verifyRegisterRange(instruction.a, results->value, "CALL result window");
                 }
                 break;
-            case Opcode::TailCall:
+            }
+
+            case Opcode::TailCall: {
                 requireARegister();
-                requireOpenCountOrNonNegative(instruction.b, "operand B");
+
+                const ImmediateOperand* arguments =
+                    requireOpenCountOrNonNegative(instruction.b, "operand B");
+
                 requireEmpty(instruction.c, "operand C");
-                if (const ImmediateOperand* arguments = asImmediate(instruction.b))
-                {
+
+                if (arguments != nullptr) {
                     verifyRegisterRange(instruction.a, arguments->value + 1,
-                        "TAIL_CALL function and argument window");
+                                        "TAIL_CALL function and argument window");
                 }
                 break;
-            case Opcode::Return:
+            }
+
+            case Opcode::Return: {
                 requireARegister();
-                requireOpenCountOrNonNegative(instruction.b, "operand B");
+
+                const ImmediateOperand* results =
+                    requireOpenCountOrNonNegative(instruction.b, "operand B");
+
                 requireEmpty(instruction.c, "operand C");
-                if (const ImmediateOperand* results = asImmediate(instruction.b))
-                {
-                    verifyRegisterRange(instruction.a, results->value,
-                        "RETURN value range");
+
+                if (results != nullptr) {
+                    verifyRegisterRange(instruction.a, results->value, "RETURN value range");
                 }
                 break;
-            case Opcode::Vararg:
+            }
+
+            case Opcode::Vararg: {
                 requireARegister();
-                requireOpenCountOrNonNegative(instruction.b, "operand B");
+
+                const ImmediateOperand* results =
+                    requireOpenCountOrNonNegative(instruction.b, "operand B");
+
                 requireEmpty(instruction.c, "operand C");
-                if (const ImmediateOperand* results = asImmediate(instruction.b))
-                {
-                    verifyRegisterRange(instruction.a, results->value,
-                        "VARARG result range");
+
+                if (results != nullptr) {
+                    verifyRegisterRange(instruction.a, results->value, "VARARG result range");
                 }
-                if (!function.isVararg)
-                {
-                    diagnostics.push_back({ BytecodeError::InvalidOperandValue,
-                        instruction.location, function.debugName,
-                        "VARARG is only valid inside a variadic function." });
+
+                if (!function.isVararg) {
+                    diagnostics.push_back({BytecodeError::InvalidOperandValue, instruction.location,
+                                           function.debugName,
+                                           "VARARG is only valid inside a variadic function."});
                 }
                 break;
+            }
+
             default:
                 break;
             }
         }
 
-        void verifyFunction(
-            const FunctionPrototype& function,
-            std::vector<BytecodeDiagnostic>& diagnostics)
+        void verifyFunction(const FunctionPrototype&         function,
+                            std::vector<BytecodeDiagnostic>& diagnostics)
         {
-            for (const Instruction& instruction : function.instructions)
-            {
+            const std::size_t  instructionCount   = function.instructions.size();
+            const std::int64_t instructionCount64 = static_cast<std::int64_t>(instructionCount);
+
+            for (std::size_t index = 0; index < instructionCount; ++index) {
+                const Instruction& instruction = function.instructions[index];
+
                 verifyOperand(instruction.a, "operand A", function, instruction, diagnostics);
                 verifyOperand(instruction.b, "operand B", function, instruction, diagnostics);
                 verifyOperand(instruction.c, "operand C", function, instruction, diagnostics);
+
                 verifyInstructionContract(function, instruction, diagnostics);
 
-                const Operand* jumpOperand = nullptr;
-                if (instruction.opcode == Opcode::Jump)
-                {
-                    jumpOperand = &instruction.a;
-                }
-                else if (instruction.opcode == Opcode::JumpIfFalse
-                    || instruction.opcode == Opcode::JumpIfTrue)
-                {
-                    jumpOperand = &instruction.b;
-                    if (!std::holds_alternative<RegisterOperand>(instruction.a.value))
-                    {
-                        diagnostics.push_back({
-                            BytecodeError::InvalidRegister,
-                            instruction.location,
-                            function.debugName,
-                            "conditional jump operand A must be a condition register."
-                        });
-                    }
-                }
+                const JumpOffsetOperand* offset = nullptr;
 
-                if (jumpOperand != nullptr)
-                {
-                    const JumpOffsetOperand* offset =
-                        std::get_if<JumpOffsetOperand>(&jumpOperand->value);
-                    if (offset == nullptr)
-                    {
-                        diagnostics.push_back({
-                            BytecodeError::MissingJumpOffset,
-                            instruction.location,
-                            function.debugName,
-                            "jump instruction is missing its relative jump offset."
-                        });
-                        continue;
+                switch (instruction.opcode) {
+                case Opcode::Jump:
+                    offset = std::get_if<JumpOffsetOperand>(&instruction.a.value);
+                    break;
+
+                case Opcode::JumpIfFalse:
+                case Opcode::JumpIfTrue:
+                    if (std::get_if<RegisterOperand>(&instruction.a.value) == nullptr) {
+                        diagnostics.push_back(
+                            {BytecodeError::InvalidRegister, instruction.location,
+                             function.debugName,
+                             "conditional jump operand A must be a condition register."});
                     }
 
-                    const std::int64_t target =
-                        static_cast<std::int64_t>(&instruction - function.instructions.data())
-                        + 1 + static_cast<std::int64_t>(offset->value);
-                    if (target < 0
-                        || target > static_cast<std::int64_t>(function.instructions.size()))
-                    {
-                        diagnostics.push_back({
-                            BytecodeError::InvalidJumpTarget,
-                            instruction.location,
-                            function.debugName,
-                            "relative jump destination is outside the function instruction stream."
-                        });
-                    }
+                    offset = std::get_if<JumpOffsetOperand>(&instruction.b.value);
+                    break;
+
+                default:
+                    break;
+                }
+
+                if (instruction.opcode != Opcode::Jump &&
+                    instruction.opcode != Opcode::JumpIfFalse &&
+                    instruction.opcode != Opcode::JumpIfTrue) {
+                    continue;
+                }
+
+                if (offset == nullptr) {
+                    diagnostics.push_back(
+                        {BytecodeError::MissingJumpOffset, instruction.location, function.debugName,
+                         "jump instruction is missing its relative jump offset."});
+                    continue;
+                }
+
+                const std::int64_t target =
+                    static_cast<std::int64_t>(index) + 1 + static_cast<std::int64_t>(offset->value);
+
+                if (target < 0 || target > instructionCount64) {
+                    diagnostics.push_back(
+                        {BytecodeError::InvalidJumpTarget, instruction.location, function.debugName,
+                         "relative jump destination is outside the function instruction stream."});
                 }
             }
 
-            for (const FunctionPrototype& nested : function.nestedFunctions)
-            {
+            for (const FunctionPrototype& nested : function.nestedFunctions) {
                 verifyFunction(nested, diagnostics);
             }
         }
@@ -435,7 +469,9 @@ namespace lunara::compiler
     std::vector<BytecodeDiagnostic> BytecodeVerifier::verify(const BytecodeChunk& chunk)
     {
         std::vector<BytecodeDiagnostic> diagnostics;
+
         verifyFunction(chunk.mainFunction, diagnostics);
+
         return diagnostics;
     }
-}
+    }

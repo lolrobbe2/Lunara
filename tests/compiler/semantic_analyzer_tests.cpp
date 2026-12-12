@@ -20,7 +20,7 @@ namespace
         Parser parser(source, version);
         ParseResult parsed = parser.parse();
         SemanticAnalyzer analyzer(version);
-        return analyzer.analyze(parsed);
+        return analyzer.analyze(std::move(parsed));
     }
 
     std::size_t count(const SemanticResult& result, SemanticError error)

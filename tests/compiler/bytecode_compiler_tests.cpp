@@ -30,7 +30,7 @@ namespace
         if (parsed.succeeded())
         {
             SemanticAnalyzer analyzer(version);
-            semantic = analyzer.analyze(parsed);
+            semantic = analyzer.analyze(std::move(parsed));
         }
 
         CompileResult compiled;
