@@ -6,6 +6,7 @@
 #include <vm/interpreter.hpp>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -260,7 +261,6 @@ TEST_CASE("VM benchmarks - bytecode function-call dispatch", "[benchmark][vm]")
         return interpreter.execute(chunk);
     };
 }
-
 
 TEST_CASE("VM benchmarks - native callback dispatch", "[benchmark][vm]")
 {
