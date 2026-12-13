@@ -1053,7 +1053,7 @@ and scanning improvements:
 No benchmark numbers are recorded here. Run the benchmark-tagged cases in the
 same optimized build configuration before drawing performance conclusions.
 The VM benchmark cases cover arithmetic/branch dispatch, numeric-for opcodes,
-table allocation and access, and nested bytecode function calls.
+table allocation and access, nested bytecode function calls, and native callback dispatch.
 
 ## Next development milestone — Stage 15
 
