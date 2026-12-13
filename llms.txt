@@ -401,6 +401,11 @@ note as the current next action.
 - Avoid unnecessary abstractions, speculative architecture, and large redesigns that do not fit the existing repository.
 - Preserve their naming, namespaces, Premake conventions, and directory structure.
 - When giving code, make it ready to integrate and include required headers, namespaces, and tests where appropriate.
+- Prefer explicit C++ types and avoid unnecessary implicit ownership or allocation.
+- For new code, prefer `std::unique_ptr` for exclusive ownership, references or non-owning pointers for synchronous borrowing, and `std::weak_ptr` only when observing an existing shared lifetime or breaking an ownership cycle. Do not introduce new `std::shared_ptr` usage merely for convenience.
+- **Important existing-runtime exception:** the managed runtime currently uses `std::shared_ptr` object handles and `use_count()`-based GC root inference. Do not convert those handles piecemeal: the collector, `Value`, closures, tables, userdata, and native callbacks depend on the current model. A migration requires a separately designed explicit-root/edge-tracing change with tests.
+- Use `std::pmr` containers when their allocations naturally share a bounded lifetime, such as AST nodes and parse-time collections. Prefer a per-operation arena (for example, `std::pmr::monotonic_buffer_resource`) when all allocations can be released together. Make resource ownership and destruction order explicit; PMR objects must never outlive their resource. Keep ordinary containers for long-lived state or when allocator propagation would complicate ownership without a measured benefit.
+- Keep performance benchmarks deterministic and representative. Pre-build bytecode and input data outside the measured region when measuring execution; benchmark compiler work separately from VM execution. Validate benchmark workloads before timing, keep benchmark cases tagged (for example, `[benchmark][vm]`), and do not claim a speedup without measurements from the target build configuration.
 - For C# answers, the user explicitly prefers not to use `var`.
 - If a task depends on files from a previous session, ask the user to upload the current source/archive or repository snapshot. Do not assume previous session attachments remain accessible.
 
@@ -418,14 +423,16 @@ note as the current next action.
 
 ## Suggested next action
 
-Integrate Stage 14 into the actual repository. Add `src/libraries/premake5.lua`
-and include `src/libraries` after `src/runtime`, `src/compiler`, and `src/vm` in
-the root workspace. Link `lunara-libraries` from the host executable that
-installs the standard libraries. Add `tests/libraries/standard_library_tests.cpp`
-to `lunara-tests`. Run with the user's real Catch2 v3, Premake, Visual Studio
-and MSVC setup. After integration, the next development task is Stage 15:
-resumable VM frames and the versioned coroutine library. Stage 17 JIT/AsmJit
-and Stage 19 host multithreading remain deferred.
+Stage 14's library project and tests are present in the current repository
+tree. The immediate next milestone is Stage 15: implement resumable VM frames
+and the versioned coroutine library. Start by redesigning execution around
+persistent call-frame state rather than wrapping the current recursive
+`executeClosure()` path; yielding must preserve parent and child frames,
+open upvalues, to-be-closed values, instruction budgets, and error unwinding.
+Add coroutine lifecycle/resume/yield tests for Lua 5.0–5.5 before claiming the
+stage complete. Run the real Catch2 v3, Premake, Visual Studio and MSVC build
+after integration. Stage 17 JIT/AsmJit and Stage 19 host multithreading remain
+deferred.
 
 ### Bytecode lowering completion and validation — Stage 7
 
@@ -1022,6 +1029,31 @@ Validation actually performed in this generation environment:
   Catch2-compatible shim, not the user's installed Catch2 v3.
 - This environment did not verify the user's real Premake/Visual Studio/MSVC
   workspace. Run that build after integrating `src/libraries/premake5.lua`.
+
+## Performance and memory-allocation update — December 13, 2026
+
+The latest performance commit on `master` applies compiler-side allocation
+and scanning improvements:
+
+- AST child nodes use exclusive `unique_ptr` ownership with a custom arena
+  deleter.
+- `ParseResult` owns its AST storage through `std::unique_ptr<AstStorage>`.
+  The arena uses a 4 KiB inline buffer and
+  `std::pmr::monotonic_buffer_resource`, with upstream allocation fallback.
+- AST collections that share the parse-result lifetime use PMR vectors.
+  `ParseResult` member order keeps the AST destroyed before its arena.
+- Lexer hot paths classify keywords by token length and scan identifiers,
+  numerals, and long-bracket bodies using source positions and
+  `std::string_view::find` where appropriate.
+- Catch2 lexer and parser benchmarks are in
+  `tests/compiler/benchamarks/`. The VM now has a separate benchmark suite in
+  `tests/vm/benchmarks/interpreter_benchmarks.cpp`; tests are included by the
+  recursive `tests/premake5.lua` source glob.
+
+No benchmark numbers are recorded here. Run the benchmark-tagged cases in the
+same optimized build configuration before drawing performance conclusions.
+The VM benchmark cases cover arithmetic/branch dispatch, numeric-for opcodes,
+table allocation and access, and nested bytecode function calls.
 
 ## Next development milestone — Stage 15
 
