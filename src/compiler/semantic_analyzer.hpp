@@ -107,7 +107,7 @@ namespace lunara::compiler
 
         // Lifetime dependencies: AST -> arena and source.
         std::shared_ptr<const std::string>                   source;
-        std::shared_ptr<std::pmr::monotonic_buffer_resource> astStorage;
+        std::unique_ptr<detail::AstStorage> astStorage;
         BlockPtr                                             chunk;
 
         SemanticResult() = default;

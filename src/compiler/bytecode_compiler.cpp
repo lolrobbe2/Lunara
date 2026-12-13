@@ -1057,7 +1057,7 @@ namespace lunara::compiler
 
                 if (isMethodCall)
                 {
-                    const RegisterIndex object = compileExpression(call.callee);
+                    const RegisterIndex object = compileExpression(call.expression);
                     const std::optional<RegisterIndex> methodWindow = reserveRegisters(2, location);
                     if (!methodWindow)
                     {
@@ -1080,7 +1080,7 @@ namespace lunara::compiler
                 }
                 else
                 {
-                    callee = compileExpression(call.callee);
+                    callee = compileExpression(call.expression);
                 }
 
                 // Evaluate arguments from left to right. Only the final argument
@@ -1259,7 +1259,7 @@ namespace lunara::compiler
             }
 
             [[nodiscard]] std::vector<RegisterIndex> compileValueList(
-                const std::vector<ExpressionPtr>& expressions,
+                const std::pmr::vector<ExpressionPtr>& expressions,
                 std::size_t expectedCount,
                 SourceLocation location)
             {

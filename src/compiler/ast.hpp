@@ -1,13 +1,17 @@
+
 #pragma once
 
 #include <compiler/token.hpp>
 
 #include <memory>
+#include <memory_resource>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace lunara::compiler {
+
 struct Expression;
 struct Statement;
 struct Block;
@@ -92,9 +96,17 @@ struct MemberExpression final
 /** @brief Represents a function call, including an optional method name. */
 struct CallExpression final
 {
-    ExpressionPtr              callee;
-    std::optional<Token>       method;
-    std::vector<ExpressionPtr> arguments;
+    ExpressionPtr                   expression;
+    std::optional<Token>            method;
+    std::pmr::vector<ExpressionPtr> arguments;
+
+    CallExpression(ExpressionPtr expression, std::optional<Token> method,
+                   std::pmr::vector<ExpressionPtr> arguments)
+        : expression(std::move(expression))
+        , method(std::move(method))
+        , arguments(std::move(arguments))
+    {
+    }
 };
 
 /** @brief Describes the syntactic form of a field in a table constructor. */
@@ -117,16 +129,20 @@ struct TableField final
 /** @brief Represents a table constructor and its fields. */
 struct TableConstructorExpression final
 {
-    std::vector<TableField> fields;
+    explicit TableConstructorExpression(std::pmr::memory_resource* resource) : fields(resource) {}
+
+    std::pmr::vector<TableField> fields;
 };
 
 /** @brief Represents a function's parameters, vararg marker, and body. */
 struct FunctionDefinition final
 {
-    std::vector<Token>   parameters;
-    bool                 isVararg = false;
-    std::optional<Token> varargName;
-    BlockPtr             body;
+    explicit FunctionDefinition(std::pmr::memory_resource* resource) : parameters(resource) {}
+
+    std::pmr::vector<Token> parameters;
+    bool                    isVararg = false;
+    std::optional<Token>    varargName;
+    BlockPtr                body;
 };
 
 /** @brief Represents an anonymous function expression. */
@@ -175,26 +191,46 @@ struct VariableDeclaration final
 /** @brief Represents a local variable declaration. */
 struct LocalDeclarationStatement final
 {
-    std::vector<VariableDeclaration> variables;
-    std::vector<ExpressionPtr>       initializers;
-    VariableAttribute                prefixAttribute = VariableAttribute::None;
+    LocalDeclarationStatement(std::pmr::vector<VariableDeclaration> variables,
+                              std::pmr::vector<ExpressionPtr>       initializers,
+                              VariableAttribute                     prefixAttribute)
+        : variables(std::move(variables))
+        , initializers(std::move(initializers))
+        , prefixAttribute(prefixAttribute)
+    {
+    }
+
+    std::pmr::vector<VariableDeclaration> variables;
+    std::pmr::vector<ExpressionPtr>       initializers;
+    VariableAttribute                     prefixAttribute = VariableAttribute::None;
 };
 
 /** @brief Represents a Lua 5.5 global declaration. */
 struct GlobalDeclarationStatement final
 {
-    std::vector<VariableDeclaration> variables;
-    std::vector<ExpressionPtr>       initializers;
-    bool                             declaresAll     = false;
-    VariableAttribute                prefixAttribute = VariableAttribute::None;
-    VariableAttribute                allAttribute    = VariableAttribute::None;
+    explicit GlobalDeclarationStatement(std::pmr::memory_resource* resource)
+        : variables(resource), initializers(resource)
+    {
+    }
+
+    std::pmr::vector<VariableDeclaration> variables;
+    std::pmr::vector<ExpressionPtr>       initializers;
+    bool                                  declaresAll     = false;
+    VariableAttribute                     prefixAttribute = VariableAttribute::None;
+    VariableAttribute                     allAttribute    = VariableAttribute::None;
 };
 
 /** @brief Represents an assignment to one or more variables. */
 struct AssignmentStatement final
 {
-    std::vector<ExpressionPtr> targets;
-    std::vector<ExpressionPtr> values;
+    AssignmentStatement(std::pmr::vector<ExpressionPtr> targets,
+                        std::pmr::vector<ExpressionPtr> values)
+        : targets(std::move(targets)), values(std::move(values))
+    {
+    }
+
+    std::pmr::vector<ExpressionPtr> targets;
+    std::pmr::vector<ExpressionPtr> values;
 };
 
 /** @brief Represents a function call used as a statement. */
@@ -233,8 +269,10 @@ struct IfBranch final
 /** @brief Represents an if statement, including elseif and optional else branches. */
 struct IfStatement final
 {
-    std::vector<IfBranch> branches;
-    BlockPtr              elseBody;
+    explicit IfStatement(std::pmr::memory_resource* resource) : branches(resource) {}
+
+    std::pmr::vector<IfBranch> branches;
+    BlockPtr                   elseBody;
 };
 
 /** @brief Represents a numeric `for` loop. */
@@ -250,9 +288,14 @@ struct NumericForStatement final
 /** @brief Represents a generic `for ... in` loop. */
 struct GenericForStatement final
 {
-    std::vector<Token>         variables;
-    std::vector<ExpressionPtr> values;
-    BlockPtr                   body;
+    explicit GenericForStatement(std::pmr::memory_resource* resource)
+        : variables(resource), values(resource)
+    {
+    }
+
+    std::pmr::vector<Token>         variables;
+    std::pmr::vector<ExpressionPtr> values;
+    BlockPtr                        body;
 };
 
 /** @brief Represents a named or method-style function declaration. */
@@ -280,7 +323,9 @@ struct GlobalFunctionStatement final
 /** @brief Represents a return statement. */
 struct ReturnStatement final
 {
-    std::vector<ExpressionPtr> values;
+    explicit ReturnStatement(std::pmr::vector<ExpressionPtr> values) : values(std::move(values)) {}
+
+    std::pmr::vector<ExpressionPtr> values;
 };
 
 /** @brief Represents a break statement. */
@@ -325,9 +370,12 @@ struct Statement final
 /** @brief Represents a sequence of statements in a Lua chunk or nested block. */
 struct Block final
 {
-    SourceLocation            location;
-    std::vector<StatementPtr> statements;
+    explicit Block(std::pmr::memory_resource* resource) : statements(resource) {}
+
+    SourceLocation                 location;
+    std::pmr::vector<StatementPtr> statements;
 };
+
 template <typename T>
 void AstDeleter<T>::operator()(T* pointer) const noexcept
 {
@@ -335,4 +383,5 @@ void AstDeleter<T>::operator()(T* pointer) const noexcept
         pointer->~T();
     }
 }
+
 } // namespace lunara::compiler

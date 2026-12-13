@@ -122,7 +122,7 @@ private:
      * @param character Character to inspect.
      * @return True if the character is between '0' and '9'.
      */
-    static bool isDigit(char character) noexcept;
+    static inline bool isDigit(char character) noexcept;
 
     /**
      * @brief Checks whether a character is an ASCII hexadecimal digit.
@@ -130,7 +130,7 @@ private:
      * @param character Character to inspect.
      * @return True if the character is a hexadecimal digit.
      */
-    static bool isHexDigit(char character) noexcept;
+    static inline bool isHexDigit(char character) noexcept;
 
     /**
      * @brief Checks whether a character is Lua whitespace.
@@ -165,14 +165,6 @@ private:
      * @return True if the text is a keyword in the selected version.
      */
     bool isKeyword(std::string_view text) const noexcept;
-
-    /**
-     * @brief Checks whether a long-bracket opening sequence is present.
-     *
-     * @return True if the current source position begins a valid
-     *         long-bracket opening sequence.
-     */
-    bool hasLongBracketOpen() const noexcept;
 
     /**
      * @brief Consumes a long-bracket opening sequence.
@@ -240,7 +232,7 @@ private:
      * @param start Source location where the string begins.
      * @return The resulting string token.
      */
-    Token scanLongString(SourceLocation start);
+    Token scanBracketOrLongString(SourceLocation start);
 
     /**
      * @brief Scans an operator or punctuation symbol.

@@ -353,27 +353,26 @@ namespace lunara::compiler
             return individual != VariableAttribute::None ? individual : prefix;
         }
 
-        void validateCloseCount(
-            const std::vector<VariableDeclaration>& variables,
-            VariableAttribute prefixAttribute,
-            SourceLocation location,
-            bool isGlobal)
+        void validateCloseCount(const std::pmr::vector<VariableDeclaration>& variables,
+                                VariableAttribute prefixAttribute, SourceLocation location,
+                                bool isGlobal)
         {
             std::size_t closeCount = 0;
-            for (const VariableDeclaration& variable : variables)
-            {
-                const VariableAttribute attribute = effectiveAttribute(variable.attribute, prefixAttribute);
+
+            for (const VariableDeclaration& variable : variables) {
+                const VariableAttribute attribute =
+                    effectiveAttribute(variable.attribute, prefixAttribute);
+
                 validateAttribute(attribute, variable.name.location, isGlobal, false);
-                if (attribute == VariableAttribute::Close)
-                {
+
+                if (attribute == VariableAttribute::Close) {
                     ++closeCount;
                 }
             }
 
-            if (closeCount > 1)
-            {
+            if (closeCount > 1) {
                 report(SemanticError::MultipleCloseVariables, location,
-                    "A declaration list can contain at most one '<close>' variable.");
+                       "A declaration list can contain at most one '<close>' variable.");
             }
         }
 
@@ -857,7 +856,7 @@ namespace lunara::compiler
                 }
                 else if constexpr (std::is_same_v<T, CallExpression>)
                 {
-                    analyzeExpression(node.callee);
+                    analyzeExpression(node.expression);
                     for (const ExpressionPtr& argument : node.arguments)
                     {
                         analyzeExpression(argument);

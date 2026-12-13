@@ -3,6 +3,7 @@
 #include <compiler/ast.hpp>
 #include <runtime/language_features.hpp>
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -13,6 +14,30 @@
 #include <new>
 
 namespace lunara::compiler {
+
+namespace detail {
+class AstStorage final
+{
+public:
+    AstStorage() : resource_(initialBuffer_.data(), initialBuffer_.size()) {}
+
+    AstStorage(const AstStorage&)            = delete;
+    AstStorage& operator=(const AstStorage&) = delete;
+
+    [[nodiscard]] std::pmr::monotonic_buffer_resource& resource() noexcept
+    {
+        return resource_;
+    }
+
+private:
+    // Used first; larger ASTs automatically fall back to heap allocations.
+    alignas(std::max_align_t) std::array<std::byte, 4096> initialBuffer_;
+
+    // Declared after the buffer so the resource is destroyed first.
+    std::pmr::monotonic_buffer_resource resource_;
+};
+} // namespace detail
+
 /** @brief Identifies a syntax error reported during parsing. */
 enum class ParseError
 {
@@ -43,54 +68,10 @@ struct ParseDiagnostic final
  */
 struct ParseResult final
 {
-    BlockPtr                           chunk;
-    std::vector<ParseDiagnostic>       diagnostics;
-    std::shared_ptr<const std::string> source;
-
-    // Keeps AST allocations alive until the AST is destroyed.
-    std::shared_ptr<std::pmr::monotonic_buffer_resource> astStorage;
-
-    ParseResult() = default;
-
-    ParseResult(BlockPtr parsedChunk, std::vector<ParseDiagnostic> parsedDiagnostics,
-                std::shared_ptr<const std::string>                   parsedSource,
-                std::shared_ptr<std::pmr::monotonic_buffer_resource> storage)
-        : chunk(std::move(parsedChunk))
-        , diagnostics(std::move(parsedDiagnostics))
-        , source(std::move(parsedSource))
-        , astStorage(std::move(storage))
-    {
-    }
-
-    ParseResult(const ParseResult&)            = delete;
-    ParseResult& operator=(const ParseResult&) = delete;
-
-    ParseResult(ParseResult&& other) noexcept
-        : chunk(std::move(other.chunk))
-        , diagnostics(std::move(other.diagnostics))
-        , source(std::move(other.source))
-        , astStorage(std::move(other.astStorage))
-    {
-    }
-
-    ParseResult& operator=(ParseResult&& other) noexcept
-    {
-        if (this != &other) {
-            // Destroy the previous AST before replacing its arena.
-            chunk       = std::move(other.chunk);
-            diagnostics = std::move(other.diagnostics);
-            source      = std::move(other.source);
-            astStorage  = std::move(other.astStorage);
-        }
-
-        return *this;
-    }
-
-    ~ParseResult()
-    {
-        // Child nodes must be destroyed before the arena.
-        chunk.reset();
-    }
+    std::shared_ptr<const std::string>  source;
+    std::unique_ptr<detail::AstStorage> astStorage;
+    BlockPtr                            chunk;
+    std::vector<ParseDiagnostic>        diagnostics;
 
     [[nodiscard]] bool succeeded() const noexcept
     {
@@ -129,7 +110,7 @@ private:
     std::shared_ptr<const std::string> source_;
     runtime::LuaVersion                 version_;
 
-    std::shared_ptr<std::pmr::monotonic_buffer_resource> astResource_;
+    std::unique_ptr<detail::AstStorage> astResource_;
 
     std::vector<Token>           tokens_;
     std::size_t                  current_ = 0;
@@ -169,11 +150,12 @@ private:
     ExpressionPtr                    parseSimpleExpression();
     ExpressionPtr                    parsePrefixExpression();
     ExpressionPtr                    parseTableConstructor();
-    std::vector<ExpressionPtr>       parseArguments();
-    std::vector<ExpressionPtr>       parseExpressionList();
-    std::vector<VariableDeclaration> parseVariableDeclarations(bool allowPrefixAttribute,
-                                                               bool globalDeclaration,
-                                                               VariableAttribute& prefixAttribute);
+    std::pmr::vector<ExpressionPtr>  parseArguments();
+    std::pmr::vector<ExpressionPtr>  parseExpressionList();
+
+    std::pmr::vector<VariableDeclaration>
+                      parseVariableDeclarations(bool allowPrefixAttribute, bool globalDeclaration,
+                                                VariableAttribute& prefixAttribute);
     VariableAttribute                parseAttribute(bool globalDeclaration);
 
     int  binaryPrecedence(const Token& token) const noexcept;

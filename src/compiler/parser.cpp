@@ -10,12 +10,17 @@ namespace {
 
 
 template <typename T, typename... Args>
-std::unique_ptr<T, AstDeleter<T>> makeAstNode(std::pmr::monotonic_buffer_resource& resource,
-                                              Args&&... args)
+std::unique_ptr<T, AstDeleter<T>> makeAstNode(detail::AstStorage& storage, Args&&... args)
 {
-    void* memory = resource.allocate(sizeof(T), alignof(T));
+    void* memory = storage.resource().allocate(sizeof(T), alignof(T));
 
-    T* object = ::new (memory) T{std::forward<Args>(args)...};
+    T* object = nullptr;
+
+    if constexpr (std::is_constructible_v<T, std::pmr::memory_resource*, Args...>) {
+        object = ::new (memory) T(&storage.resource(), std::forward<Args>(args)...);
+    } else {
+        object = ::new (memory) T{std::forward<Args>(args)...};
+    }
 
     return std::unique_ptr<T, AstDeleter<T>>(object);
 }
@@ -46,8 +51,7 @@ Parser::Parser(std::string_view source, runtime::LuaVersion version)
 
 ParseResult Parser::parse()
 {
-    // Each parse gets its own arena.
-    astResource_ = std::make_shared<std::pmr::monotonic_buffer_resource>();
+    astResource_ = std::make_unique<detail::AstStorage>();
 
     current_ = 0;
     diagnostics_.clear();
@@ -61,7 +65,14 @@ ParseResult Parser::parse()
                token.error);
     }
 
-    return ParseResult{std::move(chunk), std::move(diagnostics_), source_, astResource_};
+    ParseResult result;
+
+    result.source      = source_;
+    result.astStorage  = std::move(astResource_);
+    result.chunk       = std::move(chunk);
+    result.diagnostics = std::move(diagnostics_);
+
+    return result;
 }
 
 const Token& Parser::peek(std::size_t lookahead) const noexcept
@@ -367,7 +378,7 @@ StatementPtr Parser::parseStatement()
 
 StatementPtr Parser::parseIfStatement(SourceLocation start)
 {
-    IfStatement statement;
+    IfStatement statement{&astResource_->resource()};
 
     ExpressionPtr condition = parseExpression();
     const Token   thenToken = peek();
@@ -429,7 +440,7 @@ StatementPtr Parser::parseForStatement(SourceLocation start)
                                                  std::move(step), std::move(body)});
     }
 
-    GenericForStatement statement;
+    GenericForStatement statement{&astResource_->resource()};
     statement.variables.push_back(firstName);
     while (match(TokenKind::Comma)) {
         statement.variables.push_back(consumeIdentifier("a loop variable after ','"));
@@ -466,10 +477,11 @@ StatementPtr Parser::parseLocalStatement(SourceLocation start)
 
     VariableAttribute                prefixAttribute = VariableAttribute::None;
     const bool                       prefixAllowed   = isAtLeast(runtime::LuaVersion::Lua55);
-    std::vector<VariableDeclaration> variables =
+    std::pmr::vector<VariableDeclaration> variables =
         parseVariableDeclarations(prefixAllowed, false, prefixAttribute);
 
-    std::vector<ExpressionPtr> initializers;
+    std::pmr::vector<ExpressionPtr> initializers{&astResource_->resource()};
+
     if (match(TokenKind::Assign)) {
         initializers = parseExpressionList();
     }
@@ -490,7 +502,7 @@ StatementPtr Parser::parseGlobalStatement(SourceLocation start)
         return makeStatement(start, GlobalFunctionStatement{name, parseFunctionBody()});
     }
 
-    GlobalDeclarationStatement statement;
+    GlobalDeclarationStatement statement{&astResource_->resource()};
     statement.prefixAttribute = parseAttribute(true);
 
     if (match(TokenKind::Multiply)) {
@@ -531,7 +543,7 @@ StatementPtr Parser::parseFunctionDeclaration(SourceLocation start)
 
 StatementPtr Parser::parsePrefixStatement(SourceLocation start)
 {
-    std::vector<ExpressionPtr> targets;
+    std::pmr::vector<ExpressionPtr> targets;
     targets.push_back(parsePrefixExpression());
 
     while (match(TokenKind::Comma)) {
@@ -562,7 +574,8 @@ StatementPtr Parser::parsePrefixStatement(SourceLocation start)
 
 StatementPtr Parser::parseReturnStatement(SourceLocation start)
 {
-    std::vector<ExpressionPtr> values;
+    std::pmr::vector<ExpressionPtr> values{&astResource_->resource()};
+
     if (!isBlockTerminator() && !check(TokenKind::Semicolon)) {
         values = parseExpressionList();
     }
@@ -601,7 +614,7 @@ StatementPtr Parser::parseLabelStatement(SourceLocation start)
 
 FunctionDefinition Parser::parseFunctionBody()
 {
-    FunctionDefinition function;
+    FunctionDefinition function{&astResource_->resource()};
     consume(TokenKind::LeftParen, "'(' before function parameters");
 
     if (check(TokenKind::Identifier)) {
@@ -766,7 +779,7 @@ ExpressionPtr Parser::parsePrefixExpression()
 
         if (match(TokenKind::Colon)) {
             Token                      method    = consumeIdentifier("a method name after ':'");
-            std::vector<ExpressionPtr> arguments = parseArguments();
+            std::pmr::vector<ExpressionPtr> arguments = parseArguments();
             expression =
                 makeExpression(start.location,
                                CallExpression{std::move(expression), method, std::move(arguments)});
@@ -775,7 +788,7 @@ ExpressionPtr Parser::parsePrefixExpression()
 
         if (check(TokenKind::LeftParen) || check(TokenKind::LeftBrace) ||
             check(TokenKind::String)) {
-            std::vector<ExpressionPtr> arguments = parseArguments();
+            std::pmr::vector<ExpressionPtr> arguments = parseArguments();
             expression =
                 makeExpression(start.location, CallExpression{std::move(expression), std::nullopt,
                                                               std::move(arguments)});
@@ -791,7 +804,7 @@ ExpressionPtr Parser::parsePrefixExpression()
 ExpressionPtr Parser::parseTableConstructor()
 {
     const Token opening = consume(TokenKind::LeftBrace, "'{' to begin a table constructor");
-    TableConstructorExpression table;
+    TableConstructorExpression table{&astResource_->resource()};
 
     while (!check(TokenKind::RightBrace) && !atEnd()) {
         TableField field;
@@ -828,14 +841,19 @@ ExpressionPtr Parser::parseTableConstructor()
     return makeExpression(opening.location, std::move(table));
 }
 
-std::vector<ExpressionPtr> Parser::parseArguments()
+std::pmr::vector<ExpressionPtr> Parser::parseArguments()
 {
-    std::vector<ExpressionPtr> arguments;
+    std::pmr::vector<ExpressionPtr> arguments{&astResource_->resource()};
 
     if (match(TokenKind::LeftParen)) {
         if (!check(TokenKind::RightParen)) {
-            arguments = parseExpressionList();
+            arguments.push_back(parseExpression());
+
+            while (match(TokenKind::Comma)) {
+                arguments.push_back(parseExpression());
+            }
         }
+
         consume(TokenKind::RightParen, "')' after function arguments");
         return arguments;
     }
@@ -853,12 +871,13 @@ std::vector<ExpressionPtr> Parser::parseArguments()
 
     report(ParseError::ExpectedToken, peek(),
            "Expected a parenthesized argument list, table constructor, or string literal.");
+
     return arguments;
 }
 
-std::vector<ExpressionPtr> Parser::parseExpressionList()
+std::pmr::vector<ExpressionPtr> Parser::parseExpressionList()
 {
-    std::vector<ExpressionPtr> expressions;
+    std::pmr::vector<ExpressionPtr> expressions;
     expressions.push_back(parseExpression());
 
     while (match(TokenKind::Comma)) {
@@ -868,18 +887,21 @@ std::vector<ExpressionPtr> Parser::parseExpressionList()
     return expressions;
 }
 
-std::vector<VariableDeclaration>
+std::pmr::vector<VariableDeclaration>
 Parser::parseVariableDeclarations(bool allowPrefixAttribute, bool globalDeclaration,
                                   VariableAttribute& prefixAttribute)
 {
-    std::vector<VariableDeclaration> variables;
+    std::pmr::vector<VariableDeclaration> variables{&astResource_->resource()};
+
     if (allowPrefixAttribute) {
         prefixAttribute = parseAttribute(globalDeclaration);
     }
 
     do {
-        Token             name      = consumeIdentifier("a variable name in the declaration");
+        Token name = consumeIdentifier("a variable name in the declaration");
+
         VariableAttribute attribute = VariableAttribute::None;
+
         if (isAtLeast(runtime::LuaVersion::Lua54)) {
             attribute = parseAttribute(globalDeclaration);
         }
@@ -891,6 +913,7 @@ Parser::parseVariableDeclarations(bool allowPrefixAttribute, bool globalDeclarat
         }
 
         variables.push_back({name, attribute});
+
     } while (match(TokenKind::Comma));
 
     return variables;

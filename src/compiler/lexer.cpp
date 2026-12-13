@@ -107,26 +107,41 @@ bool Lexer::isIdentifierContinue(char character) noexcept
 
 bool Lexer::isKeyword(std::string_view text) const noexcept
 {
-    for (const std::string_view keyword : BaseKeywords) {
-        if (text == keyword) {
-            return true;
-        }
-    }
+    switch (text.size()) {
+    case 2:
+        return text == "do" || text == "if" || text == "in" || text == "or";
 
-    if (text == "goto" && isAtLeast(runtime::LuaVersion::Lua52)) {
-        return true;
-    }
+    case 3:
+        return text == "and" || text == "end" || text == "for" || text == "nil" || text == "not";
 
-    return text == "global" && isAtLeast(runtime::LuaVersion::Lua55);
+    case 4:
+        return text == "else" || text == "then" || text == "true" ||
+               (text == "goto" && isAtLeast(runtime::LuaVersion::Lua52));
+
+    case 5:
+        return text == "break" || text == "false" || text == "local" || text == "until" ||
+               text == "while";
+
+    case 6:
+        return text == "elseif" || text == "repeat" || text == "return" ||
+               (text == "global" && isAtLeast(runtime::LuaVersion::Lua55));
+
+    case 8:
+        return text == "function";
+
+    default:
+        return false;
+    }
 }
 
-bool Lexer::hasLongBracketOpen() const noexcept
+bool Lexer::consumeLongBracketOpen(std::size_t& equalsCount) noexcept
 {
     if (peek() != '[') {
         return false;
     }
 
     std::size_t index = current_ + 1;
+
     while (index < source_.size() && source_[index] == '=') {
         ++index;
     }
@@ -135,75 +150,101 @@ bool Lexer::hasLongBracketOpen() const noexcept
         return false;
     }
 
-    return isAtLeast(runtime::LuaVersion::Lua51) || index == current_ + 1;
-}
+    const std::size_t count = index - current_ - 1;
 
-bool Lexer::consumeLongBracketOpen(std::size_t& equalsCount) noexcept
-{
-    if (!hasLongBracketOpen()) {
+    if (!isAtLeast(runtime::LuaVersion::Lua51) && count != 0) {
         return false;
     }
 
-    advance();
-    equalsCount = 0;
-    while (peek() == '=') {
-        advance();
-        ++equalsCount;
-    }
-    advance();
+    equalsCount = count;
+
+    // The opening delimiter contains only '[', '=' and '['.
+    // None of these characters changes the line number.
+    const std::size_t consumed = index - current_ + 1;
+
+    current_ += consumed;
+    column_ += consumed;
+
     return true;
 }
 
+
 bool Lexer::consumeLongBracketBody(std::size_t equalsCount) noexcept
 {
-    if (!isAtLeast(runtime::LuaVersion::Lua51)) {
-        std::size_t nesting = 1;
+    const std::size_t sourceSize = source_.size();
 
-        while (!atEnd()) {
-            if (peek() == '[' && peek(1) == '[') {
-                advance();
-                advance();
+    if (!isAtLeast(runtime::LuaVersion::Lua51)) {
+        std::size_t nesting  = 1;
+        std::size_t position = current_;
+
+        while (position + 1 < sourceSize) {
+            const std::size_t opening = source_.find("[[", position);
+            const std::size_t closing = source_.find("]]", position);
+
+            if (closing == std::string_view::npos) {
+                position = sourceSize;
+                break;
+            }
+
+            if (opening != std::string_view::npos && opening < closing) {
                 ++nesting;
-            } else if (peek() == ']' && peek(1) == ']') {
-                advance();
-                advance();
-                --nesting;
-                if (nesting == 0) {
+                position = opening + 2;
+            } else {
+                position = closing + 2;
+
+                if (--nesting == 0) {
+                    const std::size_t consumed = position - current_;
+                    current_                   = position;
+                    column_ += consumed;
                     return true;
                 }
-            } else {
-                advance();
             }
         }
 
+        const std::size_t consumed = position - current_;
+        current_                   = position;
+        column_ += consumed;
         return false;
     }
 
-    while (!atEnd()) {
-        if (peek() == ']') {
-            std::size_t index       = current_ + 1;
-            std::size_t foundEquals = 0;
+    const std::size_t delimiterSize = equalsCount + 2;
 
-            while (index < source_.size() && source_[index] == '=') {
-                ++foundEquals;
-                ++index;
-            }
+    std::size_t position = current_;
 
-            if (foundEquals == equalsCount && index < source_.size() && source_[index] == ']') {
-                advance();
-                for (std::size_t count = 0; count < equalsCount; ++count) {
-                    advance();
-                }
-                advance();
-                return true;
-            }
+    while (position < sourceSize) {
+        const std::size_t candidate = source_.find(']', position);
+
+        if (candidate == std::string_view::npos) {
+            position = sourceSize;
+            break;
         }
 
-        advance();
+        const std::size_t equalsStart = candidate + 1;
+
+        std::size_t index = equalsStart;
+
+        while (index < sourceSize && source_[index] == '=') {
+            ++index;
+        }
+
+        if (index - equalsStart == equalsCount && index < sourceSize && source_[index] == ']') {
+            position = index + 1;
+
+            const std::size_t consumed = position - current_;
+            current_                   = position;
+            column_ += consumed;
+            return true;
+        }
+
+        position = candidate + 1;
     }
 
+    const std::size_t consumed = position - current_;
+    current_                   = position;
+    column_ += consumed;
     return false;
 }
+
 
 std::optional<Token> Lexer::skipTrivia()
 {
@@ -248,113 +289,153 @@ std::optional<Token> Lexer::skipTrivia()
 
 Token Lexer::scanIdentifier(SourceLocation start)
 {
-    while (isIdentifierContinue(peek())) {
-        advance();
+    while (current_ < source_.size() && isIdentifierContinue(source_[current_])) {
+        ++current_;
+        ++column_;
     }
 
     const std::string_view text = source_.substr(start.offset, current_ - start.offset);
-    return makeToken(isKeyword(text) ? TokenKind::Keyword : TokenKind::Identifier, start);
+
+    const TokenKind kind = isKeyword(text) ? TokenKind::Keyword : TokenKind::Identifier;
+
+    return {kind, text, start, LexError::None};
 }
+
 
 Token Lexer::scanNumber(SourceLocation start)
 {
+    const std::size_t sourceSize = source_.size();
+    std::size_t       position   = current_;
+
     bool malformed = false;
 
-    const bool hexadecimal = peek() == '0' && (peek(1) == 'x' || peek(1) == 'X');
+    const auto consumeDecimalDigits = [&]() noexcept {
+        while (position < sourceSize && isDigit(source_[position])) {
+            ++position;
+        }
+    };
+
+    const auto consumeHexDigits = [&]() noexcept {
+        while (position < sourceSize && isHexDigit(source_[position])) {
+            ++position;
+        }
+    };
+
+    // Detect hexadecimal notation.
+    const bool hexadecimal = position + 1 < sourceSize && source_[position] == '0' &&
+                             (source_[position + 1] == 'x' || source_[position + 1] == 'X');
+
     if (hexadecimal) {
-        if (!isAtLeast(runtime::LuaVersion::Lua51)) {
-            advance();
-            advance();
-            while (isIdentifierContinue(peek())) {
-                advance();
+        const bool supportsHex = isAtLeast(runtime::LuaVersion::Lua51);
+
+        if (!supportsHex) {
+            position += 2;
+
+            while (position < sourceSize && isIdentifierContinue(source_[position])) {
+                ++position;
             }
+
+            const std::size_t consumed = position - current_;
+            current_                   = position;
+            column_ += consumed;
+
             return makeToken(TokenKind::Invalid, start, LexError::UnsupportedFeature);
         }
 
-        advance();
-        advance();
+        const bool supportsHexFloat = isAtLeast(runtime::LuaVersion::Lua52);
 
-        std::size_t digitCount = 0;
-        while (isHexDigit(peek())) {
-            advance();
-            ++digitCount;
+        // Skip 0x / 0X.
+        position += 2;
+
+        const std::size_t integerStart = position;
+        consumeHexDigits();
+
+        bool hasMantissaDigits = position != integerStart;
+
+        // Lua 5.2+ supports hexadecimal fractional numbers.
+        if (supportsHexFloat && position + 1 < sourceSize && source_[position] == '.' &&
+            source_[position + 1] != '.') {
+            ++position;
+
+            const std::size_t fractionStart = position;
+            consumeHexDigits();
+
+            hasMantissaDigits = hasMantissaDigits || position != fractionStart;
         }
 
-        if (isAtLeast(runtime::LuaVersion::Lua52) && peek() == '.' && peek(1) != '.') {
-            advance();
-            while (isHexDigit(peek())) {
-                advance();
-                ++digitCount;
-            }
-        }
-
-        if (digitCount == 0) {
+        if (!hasMantissaDigits) {
             malformed = true;
         }
 
-        if (isAtLeast(runtime::LuaVersion::Lua52) && (peek() == 'p' || peek() == 'P')) {
-            advance();
-            if (peek() == '+' || peek() == '-') {
-                advance();
+        // Lua 5.2+ hexadecimal exponent.
+        if (supportsHexFloat && position < sourceSize &&
+            (source_[position] == 'p' || source_[position] == 'P')) {
+            ++position;
+
+            if (position < sourceSize && (source_[position] == '+' || source_[position] == '-')) {
+                ++position;
             }
 
-            std::size_t exponentDigits = 0;
-            while (isDigit(peek())) {
-                advance();
-                ++exponentDigits;
-            }
+            const std::size_t exponentStart = position;
+            consumeDecimalDigits();
 
-            if (exponentDigits == 0) {
+            if (position == exponentStart) {
                 malformed = true;
             }
         }
     } else {
-        if (peek() == '.') {
-            advance();
-            while (isDigit(peek())) {
-                advance();
-            }
+        // Decimal number beginning with a dot.
+        if (source_[position] == '.') {
+            ++position;
+            consumeDecimalDigits();
         } else {
-            while (isDigit(peek())) {
-                advance();
-            }
+            consumeDecimalDigits();
 
-            if (peek() == '.' && peek(1) != '.') {
-                advance();
-                while (isDigit(peek())) {
-                    advance();
+            // Do not consume the first dot of '..' or '...'.
+            if (position + 1 >= sourceSize ||
+                source_[position] == '.' && source_[position + 1] != '.') {
+                if (position < sourceSize && source_[position] == '.') {
+                    ++position;
+                    consumeDecimalDigits();
                 }
             }
         }
 
-        if (peek() == 'e' || peek() == 'E') {
-            advance();
-            if (peek() == '+' || peek() == '-') {
-                advance();
+        // Decimal exponent.
+        if (position < sourceSize && (source_[position] == 'e' || source_[position] == 'E')) {
+            ++position;
+
+            if (position < sourceSize && (source_[position] == '+' || source_[position] == '-')) {
+                ++position;
             }
 
-            std::size_t exponentDigits = 0;
-            while (isDigit(peek())) {
-                advance();
-                ++exponentDigits;
-            }
+            const std::size_t exponentStart = position;
+            consumeDecimalDigits();
 
-            if (exponentDigits == 0) {
+            if (position == exponentStart) {
                 malformed = true;
             }
         }
     }
 
-    if (isIdentifierContinue(peek())) {
+    // Reject invalid suffixes such as 123abc or 0x123xyz.
+    if (position < sourceSize && isIdentifierContinue(source_[position])) {
         malformed = true;
-        while (isIdentifierContinue(peek())) {
-            advance();
+
+        while (position < sourceSize && isIdentifierContinue(source_[position])) {
+            ++position;
         }
     }
+
+    // Commit the scan position once. Numeric tokens cannot contain newlines.
+    const std::size_t consumed = position - current_;
+    current_                   = position;
+    column_ += consumed;
 
     return makeToken(malformed ? TokenKind::Invalid : TokenKind::Number, start,
                      malformed ? LexError::MalformedNumber : LexError::None);
 }
+
 
 Token Lexer::scanShortString(SourceLocation start)
 {
@@ -454,9 +535,10 @@ Token Lexer::scanShortString(SourceLocation start)
                      error == LexError::None ? LexError::UnterminatedString : error);
 }
 
-Token Lexer::scanLongString(SourceLocation start)
+Token Lexer::scanBracketOrLongString(SourceLocation start)
 {
     std::size_t equalsCount = 0;
+
     if (!consumeLongBracketOpen(equalsCount)) {
         advance();
         return makeToken(TokenKind::LeftBracket, start);
@@ -571,8 +653,8 @@ Token Lexer::next()
         return scanNumber(start);
     if (character == '\'' || character == '"')
         return scanShortString(start);
-    if (character == '[' && hasLongBracketOpen())
-        return scanLongString(start);
+    if (character == '[')
+        return scanBracketOrLongString(start);
 
     return scanSymbol(start);
 }
@@ -580,13 +662,15 @@ Token Lexer::next()
 std::vector<Token> Lexer::tokenize()
 {
     std::vector<Token> tokens;
+
     while (true) {
-        Token token = next();
-        tokens.push_back(token);
-        if (token.kind == TokenKind::EndOfFile) {
+        tokens.push_back(next());
+
+        if (tokens.back().kind == TokenKind::EndOfFile) {
             break;
         }
     }
+
     return tokens;
 }
 } // namespace lunara::compiler
