@@ -165,6 +165,33 @@ namespace
         return makeChunk(std::move(function));
     }
 
+
+    [[nodiscard]] BytecodeChunk makeNativeCallChunk(std::int64_t iterations)
+    {
+        FunctionPrototype function;
+        function.debugName = "benchmark-native-calls";
+        function.maxRegisterCount = 6;
+        function.constants = {
+            lunara::compiler::StringConstant{ "increment" },
+            lunara::compiler::NumberConstant{ "0" },
+            lunara::compiler::NumberConstant{ std::to_string(iterations) }
+        };
+        function.instructions = {
+            makeInstruction(Opcode::GetField, Operand::reg(3), Operand::reg(0), Operand::constant(0)),
+            makeInstruction(Opcode::LoadConstant, Operand::reg(1), Operand::constant(1)),
+            makeInstruction(Opcode::LoadConstant, Operand::reg(2), Operand::constant(2)),
+            makeInstruction(Opcode::Move, Operand::reg(4), Operand::reg(1)),
+            makeInstruction(Opcode::Call, Operand::reg(3),
+                Operand::immediate(1), Operand::immediate(1)),
+            makeInstruction(Opcode::Move, Operand::reg(1), Operand::reg(3)),
+            makeInstruction(Opcode::Less, Operand::reg(5), Operand::reg(1), Operand::reg(2)),
+            makeInstruction(Opcode::JumpIfTrue, Operand::reg(5), Operand::jumpOffset(-4)),
+            makeInstruction(Opcode::Return, Operand::reg(1), Operand::immediate(1))
+        };
+
+        return makeChunk(std::move(function));
+    }
+
     void requireIntegerResult(const BytecodeChunk& chunk, std::int64_t expected)
     {
         BytecodeInterpreter interpreter;
@@ -231,5 +258,39 @@ TEST_CASE("VM benchmarks - bytecode function-call dispatch", "[benchmark][vm]")
     {
         BytecodeInterpreter interpreter;
         return interpreter.execute(chunk);
+    };
+}
+
+
+TEST_CASE("VM benchmarks - native callback dispatch", "[benchmark][vm]")
+{
+    const BytecodeChunk chunk = makeNativeCallChunk(FunctionCallIterations);
+
+    const auto run = [&chunk]()
+    {
+        BytecodeInterpreter interpreter;
+        interpreter.registerNative("increment", [](std::span<const Value> arguments)
+        {
+            const std::int64_t input = std::get<std::int64_t>(arguments.front().storage());
+            return std::vector<Value>{ Value(input + 1) };
+        });
+        return interpreter.execute(chunk);
+    };
+
+    const auto validation = run();
+    REQUIRE(validation.succeeded());
+    REQUIRE(validation.values.size() == 1);
+
+    const std::int64_t* actual =
+        std::get_if<std::int64_t>(&validation.values.front().storage());
+    REQUIRE(actual != nullptr);
+    if (actual != nullptr)
+    {
+        REQUIRE(*actual == FunctionCallIterations);
+    }
+
+    BENCHMARK("Native callback dispatch loop - 5,000 calls")
+    {
+        return run();
     };
 }
